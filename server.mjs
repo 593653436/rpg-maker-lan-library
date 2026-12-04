@@ -162,13 +162,13 @@ function textureMaxForRequest(req){
   if(/Android|iPhone|iPad|iPod|Mobile/i.test(ua))return 4096;
   return 16384;
 }
-const IMAGE_EXT = /\.(png|jpe?g|webp|gif|rpgmvp|png_)$/i;
+const IMAGE_EXT = /\.(png|jpe?g|webp|avif|gif|rpgmvp|png_)$/i;
 const AUTH_COOKIE='mist_session',AUTH_TTL=7*24*60*60,AUTH_ENABLED=Boolean(config.auth?.sessionSecret&&config.auth?.adminPasswordHash);
 const PUBLIC_PATHS=new Set(['/login.html','/login.css','/login.js','/config.js']);
 const ADMIN_ROUTES=[['GET',/^\/api\/(browse|jobs|game-launchers|translation-candidates|accounts)$/],['POST',/^\/api\/(?:import(?:-batch)?|accounts\/[^/]+\/(?:approve|reject))$/],['PATCH',/^\/api\/(?:games\/|settings\/guest-access$|auth\/registration$)/],['DELETE',/^\/api\/(?:games|accounts)\/[^/]+$/],['POST',/^\/api\/games\/[^/]+\/sync$/]];
 const MIME = {
   '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8',
-  '.json':'application/json; charset=utf-8','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp',
+  '.json':'application/json; charset=utf-8','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.avif':'image/avif',
   '.gif':'image/gif','.svg':'image/svg+xml','.ico':'image/x-icon','.woff':'font/woff','.woff2':'font/woff2',
   '.ttf':'font/ttf','.otf':'font/otf','.ogg':'audio/ogg','.m4a':'audio/mp4','.mp3':'audio/mpeg','.wav':'audio/wav',
   '.webm':'video/webm','.mp4':'video/mp4','.wasm':'application/wasm','.zip':'application/octet-stream','.xp3':'application/octet-stream','.efkefc':'application/octet-stream','.rpgmvp':'application/octet-stream',
@@ -876,7 +876,7 @@ async function findCover(root) {
 function managedCoverFile(rel) {
   if(!rel.startsWith('@managed/'))return null;
   const name=rel.slice('@managed/'.length);
-  if(!name||path.basename(name)!==name||!/\.(?:png|jpe?g|webp|gif)$/i.test(name))return null;
+  if(!name||path.basename(name)!==name||!/\.(?:png|jpe?g|webp|avif|gif)$/i.test(name))return null;
   return {name,file:path.join(MANAGED_COVER_DIR,name)};
 }
 function coverPriority(rel) {
@@ -886,6 +886,54 @@ function coverPriority(rel) {
   if(name.startsWith('icon/')) return 2;
   if(name.includes('system')) return 3;
   return 4;
+}
+const RECOLLECTION_SKIP_DIRS = new Set(['node_modules','lib','shared','js','css','fonts','audio','voice','se','bgm','video','videos','locales','i18n','__pycache__']);
+function recollectionCoverPriority(rel) {
+  const lower = rel.toLowerCase();
+  const base = path.posix.basename(lower).replace(/\.[^.]+$/, '');
+  if (/(?:^|\/)(?:ui|icons?|sprites?|fonts?|masks?|cursors?)\//.test(lower) || /(?:^|[_-])(?:favicon|logo|icon|mask|alpha|shadow|atlas|cursor|btn|button|blank|empty|spacer|placeholder)(?:[_-]|\d|$)/.test(base)) return 4;
+  if (/^(?:cover|poster|title|banner|keyvisual|hero|main|封面)$/.test(base) || /(?:^|\/)(?:cover|poster|title|banner|封面)/.test(lower)) return 0;
+  if (/(?:^|\/)(?:thumbs?|thumbnails?|previews?)\//.test(lower) || /(?:^|[_-])(?:thumb|thumbnail|preview|card)(?:[_-]|\d|$)/.test(base)) return 1;
+  if (/(?:^|\/)(?:scenes?|packs?|media|cg|cgs|bg|backgrounds?|images?|pictures?|img)\//.test(lower)) return 2;
+  return 3;
+}
+async function findRecollectionCoverCandidates(root, limit = 80) {
+  const jobs = [];
+  const queue = [{ dir: root, rel: '', depth: 0 }];
+  while (queue.length && jobs.length < 250) {
+    const { dir, rel, depth } = queue.shift();
+    const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
+    let filesInDir = 0;
+    let dirsInDir = 0;
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
+      const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (depth < 4 && dirsInDir < 60 && !RECOLLECTION_SKIP_DIRS.has(entry.name.toLowerCase())) {
+          queue.push({ dir: path.join(dir, entry.name), rel: entryRel, depth: depth + 1 });
+          dirsInDir++;
+        }
+        continue;
+      }
+      if (!entry.isFile() || !IMAGE_EXT.test(entry.name)) continue;
+      if (filesInDir >= 12) continue;
+      jobs.push({ full: path.join(dir, entry.name), rel: entryRel, name: entry.name });
+      filesInDir++;
+      if (jobs.length >= 250) break;
+    }
+  }
+  const items = await runBatch(jobs, 12, async ({ full, rel, name }) => {
+    const stat = await fsp.stat(full).catch(() => null);
+    if (!stat?.isFile() || stat.size < 64) return null;
+    return { path: rel, size: stat.size, encrypted: /\.(rpgmvp|png_)$/i.test(name), priority: recollectionCoverPriority(rel) };
+  });
+  return items.filter(Boolean).sort((a, b) => a.priority - b.priority || b.size - a.size || a.path.localeCompare(b.path)).slice(0, limit).map(({ priority, ...x }) => x);
+}
+async function findCoverCandidatesForItem(game, root, limit = 80) {
+  if (game?.engine === 'electron-asar') return findAsarCoverCandidates(await asarArchiveFor(game), game.webRoot || '.', limit);
+  if ((game?.type || 'game') === 'recollection') return await findRecollectionCoverCandidates(root, limit);
+  return await findCoverCandidates(root, limit);
 }
 async function findCoverCandidates(root,limit=80) {
   const jobs=[];
@@ -963,7 +1011,7 @@ async function serveCover(req,res,root,rel) {
   if(!file) return text(res,403,'禁止访问');
   const stat=await fsp.stat(file).catch(()=>null);
   if(!stat?.isFile()) return text(res,404,'封面不存在');
-  const wantThumb = req.method === 'GET' && acceptsWebp(req) && !String(req.url || '').includes('raw=1') && stat.size > 40 * 1024;
+  const wantThumb = req.method === 'GET' && acceptsWebp(req) && !String(req.url || '').includes('raw=1') && !/\.avif$/i.test(file) && stat.size > 40 * 1024;
   const etag = weakEtag(stat.size, stat.mtimeMs) + (wantThumb ? '-w' : '');
   if (etagMatches(req, etag)) {
     res.writeHead(304, { 'ETag': etag, 'Cache-Control': 'public, max-age=86400', 'Vary': 'Accept' });
@@ -999,7 +1047,7 @@ async function startImport(body) {
   const id=crypto.randomUUID();
   const rawTitle=project.kind==='asar'?await readAsarTitle(project.archive,project.webRoot):await readTitle(webRoot);
   const title=cleanName(body.title)||cleanName(rawTitle)||cleanName(path.basename(sourceDir));
-  const cover=type==='game'&&project.kind==='asar'?(findAsarCoverCandidates(project.archive,project.webRoot,1)[0]?.path||null):type==='game'&&project.kind==='web'?await findCover(webRoot):null,now=new Date().toISOString();
+  const cover=type==='game'&&project.kind==='asar'?(findAsarCoverCandidates(project.archive,project.webRoot,1)[0]?.path||null):type==='recollection'?((await findRecollectionCoverCandidates(webRoot,1))[0]?.path||null):type==='game'&&project.kind==='web'?await findCover(webRoot):null,now=new Date().toISOString();
   const game={id,type,title,sourcePath:sourceDir,webRoot:project.kind==='asar'?(project.webRoot||'.'):(path.relative(sourceDir,webRoot)||'.'),cover,notice:'',storageMode:'direct',rating:0,createdAt:now,updatedAt:now};
   if(type==='game'&&project.kind==='krkr'){game.engine=project.engine;game.runtime=project.runtime;game.xp3Files=project.xp3Files;game.launcher=null;game.translation=null}
   else if(type==='game'&&project.kind==='asar'){game.engine=project.engine;game.asarFile=project.asarFile;game.launcher=null;game.translation=null}
@@ -1035,6 +1083,7 @@ async function startSync(id) {
   if(type==='game'&&project.kind==='krkr'){game.engine=project.engine;game.runtime=project.runtime;game.xp3Files=project.xp3Files;delete game.asarFile;game.launcher=null;game.translation=null;clearKrkrArchive(game.id)}
   else if(type==='game'&&project.kind==='asar'){game.engine=project.engine;game.asarFile=project.asarFile;delete game.runtime;delete game.xp3Files;game.launcher=null;game.translation=null;game.cover=findAsarCoverCandidates(project.archive,project.webRoot,1)[0]?.path||null}
   else if(type==='game'){delete game.asarFile;delete game.runtime;delete game.xp3Files;if(game.engine==='electron-asar')delete game.engine;if(game.launcher){const launcher=await selectedLauncher(sourceDir,game.launcher.file);if(launcher.fingerprint!==game.launcher.fingerprint||!await overlayRootFor(game))await prepareLauncherOverlay(game,sourceDir,launcher);game.launcher=launcher}game.cover=await findCover(gameRoot);await attachTranslation(game)}
+  else if(type==='recollection'){const existingFile=game.cover&&!managedCoverFile(game.cover)?safeJoin(gameRoot,`/${game.cover}`):null;const keep=Boolean(game.cover&&(managedCoverFile(game.cover)||(existingFile&&(await fsp.stat(existingFile).catch(()=>null))?.isFile())));if(!keep)game.cover=(await findRecollectionCoverCandidates(gameRoot,1))[0]?.path||null}
   game.storageMode='direct';
   game.updatedAt=new Date().toISOString();
   invalidateGameCaches(game.id, project.kind==='asar'?null:gameRoot);
@@ -1060,12 +1109,12 @@ async function updateGame(id,body,user) {
     game.notice=notice;if(notice)game.noticeUpdatedAt=new Date().toISOString();else delete game.noticeUpdatedAt;gameChanged=true;
   }
   if(Object.hasOwn(body,'cover')){
-    const sourceDir=await resolveSource(game.sourcePath), gameRoot=path.resolve(sourceDir,game.webRoot||'.');
+    const gameRoot=game.engine==='electron-asar'?null:await gameRootFor(game);
     const cover=String(body.cover||'').replaceAll('\\','/');
     const managed=managedCoverFile(cover),managedStat=managed?await fsp.stat(managed.file).catch(()=>null):null;
     if(managed&&!managedStat?.isFile())throw Object.assign(new Error('本地托管封面不存在'),{status:400});
     if(!managed){
-      const candidates=game.engine==='electron-asar'?findAsarCoverCandidates(await asarArchiveFor(game),game.webRoot||'.',250):await findCoverCandidates(gameRoot,250);
+      const candidates=await findCoverCandidatesForItem(game,gameRoot,250);
       if(!candidates.some(x=>x.path===cover))throw Object.assign(new Error('封面不在候选图片中'),{status:400});
     }
     game.cover=cover;gameChanged=true;
@@ -2444,7 +2493,7 @@ const requestHandler=async(req,res)=>{
     }
     m=p.match(/^\/api\/games\/([^/]+)\/covers$/); if(m && req.method==='GET'){
       const game=findGame(m[1]); if(!game) return json(res,404,{error:'游戏不存在'});
-      const candidates=game.engine==='electron-asar'?findAsarCoverCandidates(await asarArchiveFor(game),game.webRoot||'.'):await findCoverCandidates(await gameRootFor(game));
+      const candidates=await findCoverCandidatesForItem(game,game.engine==='electron-asar'?null:await gameRootFor(game));
       return json(res,200,{cover:game.cover,candidates});
     }
     m=p.match(/^\/api\/games\/([^/]+)\/comments$/);if(m){
