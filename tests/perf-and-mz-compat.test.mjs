@@ -220,6 +220,46 @@ test('perf & MZ compat end-to-end: gzip, ETag/304, texture fast-path/disk-cache,
     // 6) /api/picture-dir includes MZ .png_
     const picDir = await fetch(`${base}/api/picture-dir/${game.id}/cg1`, { headers }).then(r => r.json());
     assert.deepEqual(picDir, ['cg1/scene01', 'cg1/scene02']);
+
+    // 7) Electron MZ (resources/App/App) + external Patch/ overlay + on-the-fly encryption + root Save/
+    const elec = path.join(gamesDir, 'Electron MZ Sample');
+    const encKeyHex = '00112233445566778899aabbccddeeff';
+    await Promise.all([
+      write(path.join(elec, 'resources', 'App', 'App', 'index.html'), '<title>Electron MZ</title><script src="js/main.js"></script>'),
+      write(path.join(elec, 'resources', 'App', 'App', 'js', 'main.js'), 'console.log("emz");'),
+      write(path.join(elec, 'resources', 'App', 'App', 'js', 'rmmz_managers.js'), 'PluginManager.makeUrl=function(f){return "js/plugins/"+f+".js"};'),
+      write(path.join(elec, 'resources', 'App', 'App', 'data', 'System.json'), JSON.stringify({ encryptionKey: encKeyHex })),
+      write(path.join(elec, 'resources', 'App', 'App', 'data', 'Map001.json'), '{"base":true}'),
+      write(path.join(elec, 'Patch', 'patch.json'), JSON.stringify({ name: 'Full Patch', version: '1.0.0' })),
+      write(path.join(elec, 'Patch', 'data', 'Map001.json'), '{"patched":true}'),
+      write(path.join(elec, 'Patch', 'data', 'PatchCommonEvents.json'), '[{"id":1,"list":[{"code":0,"indent":0,"parameters":[]}]}]'),
+      write(path.join(elec, 'Patch', 'img', 'pictures', 'p01.png'), smallPng),
+      write(path.join(elec, 'Save', 'global.rmmzsave'), 'electron-root-global'),
+    ]);
+    const browseRes = await fetch(`${base}/api/browse?type=game&path=${encodeURIComponent(gamesDir)}`, { headers }).then(r => r.json());
+    const elecEntry = browseRes.folders.find(f => f.name === 'Electron MZ Sample');
+    assert.ok(elecEntry?.playable, 'Electron MZ directory must be marked playable in /api/browse');
+    const elecImp = await fetch(base + '/api/import', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sourcePath: elec, title: 'Electron MZ Sample' }),
+    });
+    assert.equal(elecImp.status, 202);
+    const { games: games2 } = await fetch(base + '/api/games', { headers }).then(r => r.json());
+    const elecGame = games2.find(g => g.title === 'Electron MZ Sample');
+    assert.ok(elecGame);
+    const elecIdx = await fetch(`${base}/games/${elecGame.id}/`, { headers }).then(r => r.text());
+    assert.match(elecIdx, /window\.gamePatch/, 'Electron MZ index must inject window.gamePatch bridge');
+    assert.match(elecIdx, /Full Patch/);
+    const patchedMap = await fetch(`${base}/games/${elecGame.id}/data/Map001.json`, { headers }).then(r => r.json());
+    assert.equal(patchedMap.patched, true, 'Patch/data/Map001.json must override base Map001.json');
+    const patchCe = await fetch(`${base}/games/${elecGame.id}/data/PatchCommonEvents.json`, { headers }).then(r => r.json());
+    assert.equal(patchCe[0].id, 1);
+    const patchEnc = await rawRequest(`${base}/games/${elecGame.id}/img/pictures/p01.png_`, { cookie });
+    assert.equal(patchEnc.status, 200);
+    assert.equal(patchEnc.body.subarray(0, 5).toString('ascii'), 'RPGMV', 'Plain Patch PNG requested as .png_ must be encrypted on the fly');
+    const elecSaves = await fetch(`${base}/api/game-saves/${elecGame.id}`, { headers }).then(r => r.json());
+    assert.ok(elecSaves.saves.some(s => s.name === 'global'), 'Root Save/global.rmmzsave must be discovered for nested Electron webRoot');
   } finally {
     child.kill();
     await fsp.rm(root, { recursive: true, force: true });

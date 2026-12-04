@@ -31,6 +31,7 @@ import { stripPirateMarkerCode } from './pirate-marker-strip.mjs';
 import { transcodePngToWebp } from './img-webp-compat.mjs';
 import { isGodotWeb, serveGodotWeb, godotWebHttpsRedirect } from './godot-web-compat.mjs';
 import { isGameCreatorWeb, gcSaveBridgeScript, serveGameCreatorSave } from './gamecreator-compat.mjs';
+import { findElectronWebRoot, loadExternalPatch, resolveExternalPatchHit, encryptPatchBuffer, externalPatchIndexScript, clearExternalPatchCache } from './electron-patch-compat.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_FILE = process.env.RPG_CONFIG ? path.resolve(process.env.RPG_CONFIG) : path.join(ROOT, 'config.json');
@@ -340,11 +341,21 @@ async function saveMeta(gameRoot) {
   const mz=await fsp.stat(path.join(gameRoot,'js','rmmz_managers.js')).catch(()=>null);
   const mv=mz?null:await fsp.stat(path.join(gameRoot,'js','rpg_managers.js')).catch(()=>null);
   let dir=path.join(gameRoot,'save');
-  // mist: webRoot='www' 的 MV/MZ 游戏存档常在游戏根 save/（www 外），如 魔法少女苍蓝星。
-  // gameRoot/save 不存在时回退上级目录 save/，保证 SMB 存档可见/可写；正常布局不受影响。
+  // mist: webRoot='www' 或 Electron 嵌套（resources/App/App）的 MV/MZ 游戏存档常在游戏根 save/ 或 Save/。
+  // gameRoot/save 不存在时依次向上查找（最多 4 级）命中 save/Save 目录，保证 NAS 存档可见/可写。
   if(!((await fsp.stat(dir).catch(()=>null))?.isDirectory())){
-    const parentSave=path.join(path.dirname(gameRoot),'save');
-    if((await fsp.stat(parentSave).catch(()=>null))?.isDirectory())dir=parentSave;
+    let cur=path.dirname(gameRoot);
+    for(let depth=0;depth<4;depth++){
+      let found=false;
+      for(const cand of ['save','Save']){
+        const p=path.join(cur,cand);
+        if((await fsp.stat(p).catch(()=>null))?.isDirectory()){dir=p;found=true;break}
+      }
+      if(found)break;
+      const next=path.dirname(cur);
+      if(next===cur)break;
+      cur=next;
+    }
   }
   const meta = {dir,ext:mv?.isFile()?'.rpgsave':'.rmmzsave',engine:mv?.isFile()?'mv':'mz'};
   _saveMetaCache.set(gameRoot, { meta, exp: now + TTL_MS });
@@ -556,7 +567,8 @@ async function serveGameIndex(res,gameRoot,gameId) {
   // 汉化组 HUIZHI 广告横幅（固定定位弹层 + 免费游戏每日更新 + 游戏更新/发布页外链按钮）：
   // 响应层剥除整块（BEGIN..END 注释标记），SMB 源文件零改动；无该标记的游戏输出不变。
   const stripped=html.replace(/<!--\s*HUIZHI\s+BEGIN[\s\S]*?HUIZHI\s+END\s*-->/g,'');
-  const meta=await saveMeta(gameRoot),tags=[...((await fsp.stat(path.join(DATA_DIR,'mist-media',gameId,'title_fire.mp4')).catch(()=>null))?.isFile()?[mistTitleVideoTag(gameId)]:[]),`<meta name="mist-cache" content="no-store"><script>try{var _c=document.createElement('canvas'),_g=_c.getContext('webgl')||_c.getContext('experimental-webgl');if(_g){var _m=_g.getParameter(_g.MAX_TEXTURE_SIZE);if(_m>0)document.cookie='mistmts='+_m+';path=/;max-age=31536000';var _l=_g.getExtension('WEBGL_lose_context');if(_l)_l.loseContext()}}catch(e){}</script><script src="/diagnostics-recorder.js" data-mist-scope="game" data-game-id="${gameId}"></script><script src="/startup-diagnostics/${gameId}.js"></script><script src="/${meta.engine==='mv'?'mv-save-bridge':'save-bridge'}/${gameId}.js"></script>`,...(meta.engine==='mv'?[`<script src="/scenario-text-bridge/${gameId}.js"></script>`]:[]),...(await isGameCreatorWeb(gameRoot)?[gcSaveBridgeScript(gameId)]:[]),'<script>(function(){var d=0;function g(){if(d)return;try{if(typeof SceneManager!=="undefined")return;d=1;parent.postMessage({type:"mist-game-ready",scene:"(web)"},"*")}catch(e){}}function w(){setTimeout(g,1500)}if(document.readyState==="complete")w();else addEventListener("load",w,{once:true})})();</script>'];
+  const extPatch = game?.sourcePath ? await loadExternalPatch(game.sourcePath).catch(() => null) : null;
+  const meta=await saveMeta(gameRoot),tags=[...(extPatch?.info ? [externalPatchIndexScript(extPatch.info)] : []),...((await fsp.stat(path.join(DATA_DIR,'mist-media',gameId,'title_fire.mp4')).catch(()=>null))?.isFile()?[mistTitleVideoTag(gameId)]:[]),`<meta name="mist-cache" content="no-store"><script>try{var _c=document.createElement('canvas'),_g=_c.getContext('webgl')||_c.getContext('experimental-webgl');if(_g){var _m=_g.getParameter(_g.MAX_TEXTURE_SIZE);if(_m>0)document.cookie='mistmts='+_m+';path=/;max-age=31536000';var _l=_g.getExtension('WEBGL_lose_context');if(_l)_l.loseContext()}}catch(e){}</script><script src="/diagnostics-recorder.js" data-mist-scope="game" data-game-id="${gameId}"></script><script src="/startup-diagnostics/${gameId}.js"></script><script src="/${meta.engine==='mv'?'mv-save-bridge':'save-bridge'}/${gameId}.js"></script>`,...(meta.engine==='mv'?[`<script src="/scenario-text-bridge/${gameId}.js"></script>`]:[]),...(await isGameCreatorWeb(gameRoot)?[gcSaveBridgeScript(gameId)]:[]),'<script>(function(){var d=0;function g(){if(d)return;try{if(typeof SceneManager!=="undefined")return;d=1;parent.postMessage({type:"mist-game-ready",scene:"(web)"},"*")}catch(e){}}function w(){setTimeout(g,1500)}if(document.readyState==="complete")w();else addEventListener("load",w,{once:true})})();</script>'];
   if(game?.translation?.enabled)tags.push(`<script src="/translation-bridge/${gameId}.js"></script>`);
   // FOSSIL 主替代模式：核心脚本全部加载后 FOSSIL 的 fixes 会把 StorageManager.saveZip/loadZip/exists/remove
   // 覆盖为 localForage 版本（isLocalMode()=false → forage），导致 SMB 存档不可见。轮询守卫检测桥被覆盖
@@ -645,9 +657,12 @@ async function detectWebRoot(source,type='game') {
     if((await fsp.stat(dist).catch(()=>null))?.isFile())return path.join(source,'dist');
   }
   const direct=path.join(source,'index.html');if((await fsp.stat(direct).catch(()=>null))?.isFile())return source;
-  if(type==='game'){const www=path.join(source,'www','index.html');if((await fsp.stat(www).catch(()=>null))?.isFile())return path.join(source,'www')}
+  if(type==='game'){
+    const www=path.join(source,'www','index.html');if((await fsp.stat(www).catch(()=>null))?.isFile())return path.join(source,'www');
+    const electronRoot=await findElectronWebRoot(source);if(electronRoot)return electronRoot;
+  }
   if(type==='recollection'){const web=path.join(source,'web','index.html');if((await fsp.stat(web).catch(()=>null))?.isFile())return path.join(source,'web')}
-  throw Object.assign(new Error(type==='recollection'?'该目录不是网页回想室：未找到 index.html 或 web/index.html':'该目录不是可直接网页运行的 RPG Maker 游戏：未找到 index.html 或 www/index.html'),{status:422});
+  throw Object.assign(new Error(type==='recollection'?'该目录不是网页回想室：未找到 index.html 或 web/index.html':'该目录不是可直接网页运行的 RPG Maker 游戏：未找到 index.html、www/index.html 或 resources/App/App/index.html'),{status:422});
 }
 async function detectGameRoot(source){return detectWebRoot(source,'game')}
 async function detectGameProject(source) {
@@ -704,8 +719,9 @@ async function listDirectory(dir,type='game') {
       fsp.stat(path.join(full,'index.html')).catch(()=>null),
     ]);
     const nested=!direct?await fsp.stat(path.join(full,type==='game'?'www':'web','index.html')).catch(()=>null):null;
-    const krkr=type==='game'&&!direct&&!nested?await detectKrkrProject(full):null;
-    return {name:entry.name,path:full,playable:Boolean(direct?.isFile()||nested?.isFile()||krkr),engine:krkr?.engine||null,added:addedPaths.has(sourcePathKey(full)),modifiedAt:(stat?.mtime||new Date(0)).toISOString()};
+    const electron=type==='game'&&!direct&&!nested?await findElectronWebRoot(full):null;
+    const krkr=type==='game'&&!direct&&!nested&&!electron?await detectKrkrProject(full):null;
+    return {name:entry.name,path:full,playable:Boolean(direct?.isFile()||nested?.isFile()||electron||krkr),engine:krkr?.engine||null,added:addedPaths.has(sourcePathKey(full)),modifiedAt:(stat?.mtime||new Date(0)).toISOString()};
   });
   folders.sort((a,b)=>a.name.localeCompare(b.name,'zh-CN',{numeric:true}));
   // 任意地址可浏览：上级目录不再限制在根目录内；到磁盘/共享根即止。
@@ -992,6 +1008,8 @@ async function updateGame(id,body,user) {
 }
 const _gameRootCache = new Map();
 function invalidateGameCaches(gameId, root = null) {
+  const g = findGame(gameId);
+  if (g?.sourcePath) clearExternalPatchCache(g.sourcePath);
   _gameRootCache.delete(gameId);
   _overlayRootCache.delete(gameId);
   _translationMapCache.delete(gameId);
@@ -2522,6 +2540,30 @@ const requestHandler=async(req,res)=>{
       if(await isGodotWeb(baseRoot)){const red=godotWebHttpsRedirect({req,url,httpsConfig:config.https});if(red){res.writeHead(302,{Location:red,'Cache-Control':'no-store'});return res.end()}return await serveGodotWeb(req,res,{serveFile,text,json},game,baseRoot,sub,loadSession,m[1])}
       if(await isGameCreatorWeb(baseRoot)){const gcres=await serveGameCreatorSave(req,res,{serveFile,text,json},baseRoot,sub);if(gcres!==undefined)return gcres}
       if(sub.startsWith('/@mist/')){const nm=sub.slice(7);if(!nm||nm.includes('..')||nm.includes('/')||nm.includes(String.fromCharCode(92)))return text(res,404,'资源不存在');return await serveFile(req,res,path.join(DATA_DIR,'mist-media',m[1]),'/'+nm,'public, max-age=86400')}if(url.searchParams.get('mistprobe')==='1'){const probeFile=safeJoin(root,sub),probeStat=probeFile?await fsp.stat(probeFile).catch(()=>null):null;res.writeHead(probeStat?.isFile()?200:404,{'Content-Type':'text/plain; charset=utf-8','Content-Length':0,'Cache-Control':'no-store'});return res.end()}if(sub==='/'||sub==='/index.html')return await serveGameIndex(res,baseRoot,m[1]);
+      // mist: Electron 外部 Patch/ 覆盖层（data/img/audio/movies，自动对齐 steam-mz-template patchCore 规则）
+      if(/^\/(?:data|img|audio|movies)\//i.test(sub)&&game.sourcePath){
+        const extPatch=await loadExternalPatch(game.sourcePath).catch(()=>null);
+        if(extPatch){
+          const keys=sub.endsWith('_')?await encryptionKeys(baseRoot):null;
+          const encKey=keys&&keys[0]&&keys[0].length===16?keys[0]:null;
+          const hit=resolveExternalPatchHit(extPatch,sub,Boolean(encKey));
+          if(hit){
+            if(hit.encrypt&&encKey){
+              const stat=await fsp.stat(hit.file).catch(()=>null);
+              if(stat?.isFile()){
+                const etag=weakEtag(stat.size,stat.mtimeMs)+'-pe';
+                if(etagMatches(req,etag)){res.writeHead(304,{'ETag':etag,'Cache-Control':'public, max-age=86400'});return res.end()}
+                const body=encryptPatchBuffer(await fsp.readFile(hit.file),encKey);
+                res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':body.length,'Cache-Control':'public, max-age=86400','ETag':etag});
+                return req.method==='HEAD'?res.end():res.end(body);
+              }
+            }else{
+              const relFromPatch='/'+path.relative(extPatch.dir,hit.file).replaceAll('\\','/');
+              return await serveFile(req,res,extPatch.dir,relFromPatch,'public, max-age=86400',loadSession);
+            }
+          }
+        }
+      }
       if(sub==='/js/main.js')return await serveMainCompat(req,res,root,game.id,loadSession);if(sub==='/js/plugins.js')return await servePluginListCompat(req,res,root,loadSession,game.id);if(sub==='/js/plugins/TS_CommonSave.js')return await serveTSCommonSaveCompat(req,res,root,loadSession);if(drsBoost&&sub==='/js/plugins/DRS_BoostEngine.js')return await serveDrsBoostEngineCompat(req,res,root,game.id,loadSession);if(nwjs&&sub==='/js/plugins/DRS_BoostEngineMV.js')return await serveDrsBoostEngineCompat(req,res,root,game.id,loadSession,'DRS_BoostEngineMV.js');if(hiroka&&new RegExp(`^/js/plugins/(?:${HIROKA_PLUGIN_DIR}/)?(?:PluginUtils|AsyncLoadImage|AdvExtention|FontDictionary)\\.js$`).test(sub))return await serveHirokaPluginCompat(req,res,root,game.id,path.basename(sub,'.js'),loadSession);if(/^\/js\/plugins\/(?:Text2Frame|del_Text2Frame|del_CBR_LoadAllMapFile)\.js$/.test(sub))return await serveText2FrameCompat(req,res,root,path.basename(sub,'.js'),loadSession);if(sub==='/js/plugins/CommonSave.js')return await serveCommonSaveCompat(req,res,root,loadSession);if(/^\/js\/plugins\/(?:TS_ReplayMode|TS_Decode)\.js$/.test(sub))return await serveScenarioPluginCompat(req,res,root,path.basename(sub,'.js'),loadSession);if(/^\/js\/plugins\/(?:TitleExtra|CGGallery|EventGallery|SubFolderPicture)\.js$/.test(sub))return await serveGalleryUnlockCompat(req,res,root,game.id,path.basename(sub,'.js'),loadSession);if(sub==='/js/plugins/CsvAutoLoader.js')return await serveCsvAutoLoaderCompat(req,res,root,loadSession);if(sub==='/js/plugins/mtool_translator.js')return await serveMtoolFastCompat(req,res,root,loadSession);if(sub==='/lng.txt'){const lngSrc=await fsp.readFile(path.join(root,'..','lng.txt')).catch(()=>null)||await fsp.readFile(path.join(root,'lng.txt')).catch(()=>null);if(!lngSrc)return text(res,404,'文件不存在');res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Content-Length':lngSrc.length,'Cache-Control':'no-store'});return res.end(lngSrc)}if(sub==='/js/plugins/JsScript76Set.js')return await serveJsScript76SetCompat(req,res,root,loadSession);if(sub==='/js/plugins/JsScript64Set.js')return await serveJsScript64SetCompat(req,res,root,loadSession);if(sub==='/js/plugins/PicturePointColor.js')return await servePicturePointColorCompat(req,res,root,loadSession);if(sub==='/js/plugins/SaveSlotCustom.js')return await serveSaveSlotCustomCompat(req,res,root,loadSession);if(sub==='/js/plugins/DRS_AllDataExtractor.js')return await serveDevExtractorCompat(req,res,root,loadSession);if(sub==='/js/plugins/Movie.js')return await serveMovieFPluginCompat(req,res,root,loadSession);if(sub==='/js/plugins/Sakura_MapNameExtend.js')return await serveSakuraMapNameCompat(req,res,root,loadSession);if(sub==='/js/plugins/SoR_DataNoteExtension_MZ.js')return await serveSoRDataNoteCompat(req,res,root,loadSession);if(sub==='/js/plugins/MoviePicture.js')return await serveMoviePictureCompat(req,res,root,loadSession);if(sub==='/js/plugins/Ayatam_AdvancedCharacterGraphics.js')return await serveAyatamCompat(req,res,root,baseRoot,loadSession);if(sub==='/js/plugins/enc_lv2d.js')return await serveEncLv2dCompat(req,res,root,loadSession);if(itanki&&(sub==='/js/plugins/DKTools.js'||sub==='/js/plugins/DKTools.v5.js'))return await serveItankiDKToolsCompat(req,res,root,sub,loadSession);if(itanki&&sub==='/js/plugins/live2d/cubism4ForMZ.js')return await serveItankiCubismCompat(req,res,root,loadSession);if(sub==='/js/plugins/FlowerCore.js'&&flowerCore)return await serveFlowerCoreCompat(req,res,root,loadSession);if(sub==='/js/plugins/Wataridori_AddFileSystem.js'&&wataridori)return await serveWataridoriCompat(req,res,root,loadSession);if(sub==='/js/plugins/Torigoya_Achievement2.js'&&wataridori)return await serveTorigoyaAchievementCompat(req,res,root,loadSession);if(sub==='/js/plugins/NekoGakuen_SteamworksAPI.js'&&steamworks)return await serveSteamworksCompat(req,res,root,loadSession);if(sub==='/js/plugins/Ramza_PreTitleSplash_MZ.js')return await serveRamzaSplashCompat(req,res,root,loadSession);if(sub==='/js/plugins/Chimaki_Lang.js')return await serveChimakiLangCompat(req,res,root,loadSession);if(sub==='/js/plugins/villaA_AnimationTitleButtonFilter1.js')return await serveVillaAAnimationTitleCompat(req,res,root,loadSession);if(sub==='/js/plugins/CGMZ_SplashScreen.js')return await serveCycloneSplashCompat(req,res,root,loadSession);if(sub==='/js/plugins/stwv_allDataFlag.js')return await serveStwvAllDataFlagCompat(req,res,root,loadSession);if(sub==='/data/ExternMessage_en.csv'&&externMessage)return await serveExternMessageCsvCompat(req,res,root,loadSession);if(sub==='/data/CommonEvents.json')return await serveCommonEventsCompat(req,res,root,loadSession);if(sub==='/js/rpg_core.js'||sub==='/js/rmmz_core.js')return await serveCoreWithCompat(req,res,root,path.basename(sub),loadSession,game.id);if(hiroka&&/\.(?:png_?|ogg_?)$/i.test(sub)){const r=await serveHirokaEncryptedCompat(req,res,root,sub,loadSession,game.id);if(r!==null)return r}if(eli){const r=await serveEliPictureCompat(req,res,root,sub,loadSession);if(r!==null)return r}if(itanki){const r=await serveItankiStampCompat(req,res,sub,loadSession);if(r!==null)return r;const r2=await serveItankiLocaleCompat(req,res,root,sub,loadSession);if(r2!==null)return r2}if(sub.startsWith('/img/')){const at=await serveAtlasCompat(req,res,root,sub);if(at!==null)return at;const r=await serveImageTextureCompat(req,res,root,sub);if(r===true)return;if(r&&typeof r==='object')return await serveFile(req,res,root,sub,'public, max-age=86400',loadSession,{},false,r);const r2=await serveMissingImageFallback(req,res,root,sub);if(r2!==null)return r2}if(/\.m4a$/i.test(sub)&&await serveM4aFallback(req,res,root,sub,game.id,loadSession))return;if(/\.rpgmvm$/i.test(sub)&&await serveEncryptedAudioM4a(req,res,root,sub,game,loadSession))return;if(/^\/js\/plugins\/.+\.js$/i.test(sub)){const r=await servePluginMarkerStripCompat(req,res,root,sub,loadSession);if(r!==null)return r}return await serveFile(req,res,root,sub,'public, max-age=86400',loadSession);
     }
     if(p==='/player.html'&&url.searchParams.get('game')){const game=games.find(g=>g.id===url.searchParams.get('game'));if(game?.engine==='krkr2')return await serveFile(req,res,PUBLIC_DIR,p,'no-cache',null,krkrIsolation);if(game&&game.type==='game'){const groot=await gameRootFor(game).catch(()=>null);if(groot&&await isGodotWeb(groot)){const red=godotWebHttpsRedirect({req,url,httpsConfig:config.https});if(red){res.writeHead(302,{Location:red,'Cache-Control':'no-store'});return res.end()}}}}
