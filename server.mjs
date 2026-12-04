@@ -1,4 +1,5 @@
 import http from 'node:http';
+import http2 from 'node:http2';
 import https from 'node:https';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -6,6 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
@@ -17,7 +19,7 @@ import { chimakiLangFsCompat } from './chimaki-lang-compat.mjs';
 import { clearKrkrArchive, detectKrkrProject, serveKrkrArchive } from './krkr-adapter.mjs';
 import { buildKrkrHttpsRedirect } from './krkr-security.mjs';
 import { COMPAT_SIGNATURES } from './compat-signatures.mjs';
-import { downscalePng, encryptRpgPng, pngDimensions, atlasScaleFor, scaleAtlasText } from './texture-compat.mjs';
+import { downscalePng, downscalePngAsync, encryptRpgPng, pngDimensions, atlasScaleFor, scaleAtlasText } from './texture-compat.mjs';
 import { transcodeOggToM4a, transcodeOggBufferToM4a, oggRelToCacheRel } from './m4a-bridge.mjs';
 import { decryptLegacyMv, encryptLegacyMv, loadEncryptionKey } from './mv-audio-crypto.mjs';
 import { serializeSaveWrite, atomicWriteSave } from './save-write.mjs';
@@ -89,10 +91,60 @@ async function compatMatches(game,key){
 }
 const MAX_BODY = 1024 * 1024;
 const MAX_SAVE_BODY = 10 * 1024 * 1024;
+const scryptAsync = promisify(crypto.scrypt);
+const SMB_STREAM_HWM = 256 * 1024;
+const TTL_MS = 60 * 1000;
+const COMPRESSIBLE_CT = /^(?:text\/|application\/(?:json|javascript|wasm)|image\/svg\+xml)/i;
+function createLimiter(max = 3) {
+  let active = 0;
+  const queue = [];
+  const next = () => {
+    while (active < max && queue.length) {
+      active++;
+      const { fn, resolve, reject } = queue.shift();
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => { active--; next(); });
+    }
+  };
+  return (fn) => new Promise((resolve, reject) => { queue.push({ fn, resolve, reject }); next(); });
+}
+async function runBatch(items, limit, fn) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const i = cursor++;
+      results[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+function acceptsGzip(req) { return /\bgzip\b/i.test(String(req?.headers?.['accept-encoding'] || '')); }
+function acceptsWebp(req) { return /\bimage\/webp\b/i.test(String(req?.headers?.accept || '')); }
+function weakEtag(size, mtimeMs) { return `W/"${size.toString(16)}-${Math.trunc(mtimeMs).toString(16)}"`; }
+function contentEtag(buf) { return `"${crypto.createHash('sha1').update(buf).digest('base64url').slice(0, 16)}"`; }
+function etagMatches(req, etag) {
+  const inm = req?.headers?.['if-none-match'];
+  if (!inm || !etag) return false;
+  if (inm.trim() === '*') return true;
+  const norm = (s) => s.trim().replace(/^W\//i, '');
+  const target = norm(etag);
+  return inm.split(',').some((part) => norm(part) === target);
+}
+function gzipBuffer(buf) {
+  return new Promise((resolve, reject) => zlib.gzip(buf, { level: 6 }, (err, out) => (err ? reject(err) : resolve(out))));
+}
+function reqHostOf(req) { return String(req?.headers?.host || req?.headers?.[':authority'] || ''); }
 // mist: knsGlobalInfo = KNS_GlobalInfo 插件（愛と平和の魔法少女ローゼリーフ 等 KNS 系游戏）每局必写的
 // 全局旗标档；不在白名单时写档被 400 拒绝 → 游戏侧 onReject 停主循环 → 启动闪屏冻结黑屏（2026-09）。
 // mist: _by_[a-z0-9_]+ = BY_GlobalData 等 BY 系插件全局档（Loccubus v1.0：400 → CG 解锁记录读不到、回想内计数全 0）；master = NovelGameUI 跳过标记主档。
 const SAVE_NAME = /^(global|config|common|shared|uta_common|rngd_recomode_switch|ntretdRecoUnlock|anotherNewGame|achievement[s]?|titleInfo|GlobalData|drill_global|drill_timer|gameEnd|gameRecall|gameCloth|trueEnd|file\d+|autosave|MAkaisouSlumguide|knsGlobalInfo|saveimg\d+|_by_[a-z0-9_]+|master)$/;
+// mist: MZ 插件（VisuMZ / NUUN / CGMZ / 各类 CommonSave / 回想解锁）常通过 StorageManager.saveObject 自定义存档名；
+// 对 MZ 引擎放宽为安全字符校验（排除路径分隔符、点号与控制字符），MV 保持原白名单不变。
+const MZ_SAFE_SAVE_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+function isValidSaveName(saveName, engine = 'mv') {
+  return engine === 'mz' ? MZ_SAFE_SAVE_NAME.test(saveName) : SAVE_NAME.test(saveName);
+}
 const RGSS3_SAVE_NAME = /^(?:Save\d{2,3}|QuickSave|PublicData|WindowSize)$/;
 const RPG_HEADER = Buffer.from('5250474d560000000003010000000000','hex');
 const PNG_HEADER = Buffer.from('89504e470d0a1a0a0000000d49484452','hex');
@@ -125,13 +177,16 @@ const MIME = {
 // 为 AAC(.m4a) 缓存到本地（不改 NAS 原文件），供手机请求命中。桌面仍走 .ogg，行为不变。
 const M4A_CACHE_DIR = path.join(DATA_DIR, 'audio-m4a');
 const IMG_WEBP_CACHE_DIR = path.join(DATA_DIR, 'img-webp');
+const DOWNSCALE_CACHE_DIR = path.join(DATA_DIR, 'img-downscale');
+const COVER_THUMB_DIR = path.join(DATA_DIR, 'cover-thumbs');
 const IMAGE_WEBP = config.imageWebp || null;
 function imageWebpFor(gameId) {
   const c = IMAGE_WEBP; if (!c || !c.enabled) return null;
   const ids = c.gameIds; if (Array.isArray(ids) && ids.length && !ids.includes(gameId)) return null;
   return { maxWidth: Number(c.maxWidth) || 1280, quality: Number(c.quality) || 82, minBytes: Number(c.minBytes) || 180000 };
 }
-let imageWebpQueue = Promise.resolve();
+const runWebpTask = createLimiter(2);
+const _webpInFlight = new Map();
 async function webpVariant(gameId, sub, png, cfg) {
   let rel = sub; while (rel.startsWith('/')) rel = rel.slice(1);
   if (rel.endsWith('.png_')) rel = rel.slice(0, -5); else if (rel.endsWith('.png')) rel = rel.slice(0, -4);
@@ -139,12 +194,15 @@ async function webpVariant(gameId, sub, png, cfg) {
   const outFile = path.join(IMG_WEBP_CACHE_DIR, gameId, rel + '.webp');
   const hit = await fsp.readFile(outFile).catch(() => null);
   if (hit && hit.length) return hit;
-  const task = imageWebpQueue.then(async () => {
-    const again = await fsp.readFile(outFile).catch(() => null);
-    if (again && again.length) return again;
-    return await transcodePngToWebp(png, outFile, { ffmpeg: FFMPEG_BIN, maxWidth: cfg.maxWidth, quality: cfg.quality });
-  });
-  imageWebpQueue = task.then(() => {}, () => {});
+  let task = _webpInFlight.get(outFile);
+  if (!task) {
+    task = runWebpTask(async () => {
+      const again = await fsp.readFile(outFile).catch(() => null);
+      if (again && again.length) return again;
+      return await transcodePngToWebp(png, outFile, { ffmpeg: FFMPEG_BIN, maxWidth: cfg.maxWidth, quality: cfg.quality });
+    }).finally(() => { _webpInFlight.delete(outFile); });
+    _webpInFlight.set(outFile, task);
+  }
   try { return await task; } catch (e) { console.error('[webp] 转码失败', e.message); return null; }
 }
 async function finalizeHirokaImage(req, payload, sub, gameId) {
@@ -158,8 +216,12 @@ async function finalizeHirokaImage(req, payload, sub, gameId) {
 }
 const FFMPEG_BIN = process.env.FFMPEG_PATH || config.ffmpegPath || 'ffmpeg';
 let m4aTranscodeQueue = Promise.resolve();
+const runM4aTask = createLimiter(3);
+const _m4aInFlight = new Map();
+const runCoverThumbTask = createLimiter(2);
+const _coverThumbInFlight = new Map();
 
-await Promise.all([fsp.mkdir(DATA_DIR,{recursive:true}),fsp.mkdir(MANAGED_COVER_DIR,{recursive:true}),fsp.mkdir(M4A_CACHE_DIR,{recursive:true})]);
+await Promise.all([fsp.mkdir(DATA_DIR,{recursive:true}),fsp.mkdir(MANAGED_COVER_DIR,{recursive:true}),fsp.mkdir(M4A_CACHE_DIR,{recursive:true}),fsp.mkdir(DOWNSCALE_CACHE_DIR,{recursive:true}),fsp.mkdir(COVER_THUMB_DIR,{recursive:true})]);
 let games = await loadJson(GAMES_FILE, []);
 let users = await loadJson(USERS_FILE, {version:1,accounts:[]});
 let ratings = await loadJson(RATINGS_FILE, {version:1,games:{},legacyRatingsMigrated:false});
@@ -178,18 +240,27 @@ for(const list of Object.values(comments.games))if(Array.isArray(list))for(const
 for(const item of games)if(!item.type)item.type='game';
 if(!ratings.legacyRatingsMigrated){for(const game of games){const value=Number(game.rating)||0;if(value>0&&!ratings.games[game.id])ratings.games[game.id]={[`legacy:${game.id}`]:value}}ratings.legacyRatingsMigrated=true;await atomicJson(RATINGS_FILE,ratings)}
 await migrateLegacySaveFallback();
+const gamesById = new Map();
+function rebuildGamesIndex() {
+  gamesById.clear();
+  for (const g of games) gamesById.set(g.id, g);
+}
+function findGame(id) { return gamesById.get(id) || null; }
+rebuildGamesIndex();
 const jobs = new Map();
 const loadSessions = new Map();
 let writeQueue = Promise.resolve();
-for(const game of games){
-  if(game.type!=='game')continue;
-  try{await attachTranslation(game)}catch{}
+// mist: 启动时不再对已记录 translation 字段的数百个游戏串行扫 SMB；仅对历史未检测过的条目做有限并发补齐。
+const _needStartupTranslation = games.filter(g => g.type === 'game' && g.translation === undefined && !Object.hasOwn(g, 'translationSelection'));
+if (_needStartupTranslation.length) {
+  await runBatch(_needStartupTranslation, 8, async (game) => { try { await attachTranslation(game); } catch {} });
 }
 
 function loadJson(file, fallback) {
   return fsp.readFile(file, 'utf8').then(JSON.parse).catch(() => fallback);
 }
 function saveGames() {
+  rebuildGamesIndex();
   writeQueue = writeQueue.then(() => atomicJson(GAMES_FILE, games));
   return writeQueue;
 }
@@ -220,6 +291,15 @@ async function atomicJson(file, value) {
 }
 function json(res, status, value) {
   const body = Buffer.from(JSON.stringify(value));
+  const req = res.__mistReq;
+  if (body.length >= 2048 && acceptsGzip(req)) {
+    const gz = zlib.gzipSync(body, { level: 5 });
+    if (gz.length < body.length) {
+      res.writeHead(status, { 'Content-Type':'application/json; charset=utf-8', 'Content-Encoding':'gzip', 'Vary':'Accept-Encoding', 'Content-Length':gz.length, 'Cache-Control':'no-store' });
+      res.end(gz);
+      return;
+    }
+  }
   res.writeHead(status, { 'Content-Type':'application/json; charset=utf-8', 'Content-Length':body.length, 'Cache-Control':'no-store' });
   res.end(body);
 }
@@ -253,7 +333,10 @@ function saveNameFromId(id) {
   const value=Number(id); if(!Number.isInteger(value))return null;
   return value<0?'config':value===0?'global':`file${value}`;
 }
+const _saveMetaCache = new Map();
 async function saveMeta(gameRoot) {
+  const now = Date.now(), cached = _saveMetaCache.get(gameRoot);
+  if (cached && cached.exp > now) return cached.meta;
   const mz=await fsp.stat(path.join(gameRoot,'js','rmmz_managers.js')).catch(()=>null);
   const mv=mz?null:await fsp.stat(path.join(gameRoot,'js','rpg_managers.js')).catch(()=>null);
   let dir=path.join(gameRoot,'save');
@@ -263,10 +346,12 @@ async function saveMeta(gameRoot) {
     const parentSave=path.join(path.dirname(gameRoot),'save');
     if((await fsp.stat(parentSave).catch(()=>null))?.isDirectory())dir=parentSave;
   }
-  return {dir,ext:mv?.isFile()?'.rpgsave':'.rmmzsave',engine:mv?.isFile()?'mv':'mz'};
+  const meta = {dir,ext:mv?.isFile()?'.rpgsave':'.rmmzsave',engine:mv?.isFile()?'mv':'mz'};
+  _saveMetaCache.set(gameRoot, { meta, exp: now + TTL_MS });
+  return meta;
 }
-function saveFileFor(saveDir,saveName,ext='.rmmzsave') {
-  if(!SAVE_NAME.test(saveName)) throw Object.assign(new Error('存档名称无效'),{status:400});
+function saveFileFor(saveDir,saveName,ext='.rmmzsave',engine=ext==='.rpgsave'?'mv':'mz') {
+  if(!isValidSaveName(saveName,engine)) throw Object.assign(new Error('存档名称无效'),{status:400});
   return path.join(saveDir,`${saveName}${ext}`);
 }
 function canWriteGameSaves(user){return user.role==='admin'||user.role==='user'}
@@ -288,14 +373,17 @@ async function removeUserGameSaves(gameId){for(const entry of await fsp.readdir(
 async function listSaves(gameRoot,gameId,user) {
   const meta=await saveMeta(gameRoot),merged=new Map();
   const locations=[[meta.dir,'source-readonly']];if(canWriteGameSaves(user))locations.push([path.join(USER_SAVE_DIR,gameSaveUserKey(user),gameId),'user-local']);
+  const mzRe=/^([A-Za-z0-9_-]{1,64})\.(rmmzsave)$/i;
+  const mvRe=/^(global|config|common|shared|uta_common|rngd_recomode_switch|ntretdRecoUnlock|anotherNewGame|achievement[s]?|titleInfo|GlobalData|drill_global|drill_timer|gameEnd|gameRecall|gameCloth|trueEnd|file\d+|autosave|MAkaisouSlumguide|knsGlobalInfo|saveimg\d+|_by_[a-z0-9_]+|master)\.(rpgsave)$/i;
+  const entryRe=meta.engine==='mz'?mzRe:mvRe;
   for(const [dir,location] of locations){
     const entries=await fsp.readdir(dir,{withFileTypes:true}).catch(()=>[]);
-    for(const e of entries){const m=/^(global|config|common|shared|uta_common|rngd_recomode_switch|ntretdRecoUnlock|anotherNewGame|achievement[s]?|titleInfo|GlobalData|drill_global|drill_timer|gameEnd|gameRecall|gameCloth|trueEnd|file\d+|autosave|MAkaisouSlumguide|knsGlobalInfo|saveimg\d+|_by_[a-z0-9_]+|master)\.(rmmzsave|rpgsave)$/i.exec(e.name);if(!e.isFile()||!m||path.extname(e.name).toLowerCase()!==meta.ext)continue;const stat=await fsp.stat(path.join(dir,e.name)),lower=m[1].toLowerCase(),name=lower==='titleinfo'?'titleInfo':lower==='anothernewgame'?'anotherNewGame':m[1];merged.set(name,{name,bytes:stat.size,updatedAt:stat.mtime.toISOString(),location})}
+    for(const e of entries){const m=entryRe.exec(e.name);if(!e.isFile()||!m||path.extname(e.name).toLowerCase()!==meta.ext)continue;const stat=await fsp.stat(path.join(dir,e.name)),lower=m[1].toLowerCase(),name=lower==='titleinfo'?'titleInfo':lower==='anothernewgame'?'anotherNewGame':m[1];merged.set(name,{name,bytes:stat.size,updatedAt:stat.mtime.toISOString(),location})}
   }
   return {engine:meta.engine,extension:meta.ext,canSave:canWriteGameSaves(user),saves:[...merged.values()].sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}))};
 }
 async function serveSave(req,res,user,gameRoot,gameId,saveName) {
-  const meta=await saveMeta(gameRoot),local=userSaveFile(user,gameId,saveName,meta.ext),source=saveFileFor(meta.dir,saveName,meta.ext),localStat=local?await fsp.stat(local).catch(()=>null):null,file=localStat?.isFile()?local:source,stat=localStat?.isFile()?localStat:await fsp.stat(source).catch(()=>null);
+  const meta=await saveMeta(gameRoot),local=userSaveFile(user,gameId,saveName,meta.ext),source=saveFileFor(meta.dir,saveName,meta.ext,meta.engine),localStat=local?await fsp.stat(local).catch(()=>null):null,file=localStat?.isFile()?local:source,stat=localStat?.isFile()?localStat:await fsp.stat(source).catch(()=>null);
   if(!stat?.isFile()) return text(res,404,'存档不存在');
   res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':stat.size,'Cache-Control':'no-store'});
   if(req.method==='HEAD')return res.end();
@@ -374,9 +462,9 @@ async function writeRgssSave(req,res,user,gameId,saveName){
   return json(res,200,{ok:true,name:saveName,bytes:data.length,location:'user-local'});
 }
 function translationBridge(gameId) {
-  return `(() => {\n  const state={map:null};\n  const load=fetch('/api/game-translation/${gameId}',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{state.map=d?.map||{};state.norm={};try{for(const k in state.map){if(state.map[k]===k)continue;const n=normKey(k);if(n&&!(n in state.norm))state.norm[n]=state.map[k]}}catch{}}).catch(e=>{console.error('[雾灯翻译]',e);state.map={}});\n  const trimBoth=text=>typeof text==='string'?text.replace(/^[\\u3000\\s]+|[\\u3000\\s]+$/g,''):text;const normKey=text=>{if(typeof text!=='string')return text;const s=clean(text).replace(/[.．。…]{2,}/g,'…');return s.replace(/^[　「『"'（(【[]+/,'').replace(/[\\u005d　」』"'.…！？。，、：；,!?）)】♡♥❤]+$/,'').trim()};const clean=text=>trimBoth(String(text).replace(controls,''));const exact=text=>{if(typeof text!=='string'||!state.map)return text;const v=translatedValue(text);return v!==null?v:text};\n  const controls=/((?:\\\\|\\x1b)(?:[A-Za-z]+(?:\\[[^\\]]*\\]|<[^>]*>)?|[{}.$|!><^#]))/gi;\n  const leadingControls=/^((?:(?:\\\\|\\x1b)(?:[A-Za-z]+(?:\\[[^\\]]*\\]|<[^>]*>)?|[{}.$|!><^]))+)/i;\n  const controlFree=text=>text.replace(controls,'');\n  const tvBase=key=>{if(Object.prototype.hasOwnProperty.call(state.map,key)&&state.map[key]!==key)return state.map[key];const k1=trimBoth(key),k2=clean(key);if(k1!==key&&Object.prototype.hasOwnProperty.call(state.map,k1)&&state.map[k1]!==k1)return state.map[k1];if(k2!==key&&Object.prototype.hasOwnProperty.call(state.map,k2)&&state.map[k2]!==k2)return state.map[k2];const k3=normKey(key);if(state.norm&&state.norm[k3]!==undefined&&state.norm[k3]!==key)return state.norm[k3];const im=k3.match(/^(?:[ぁ-んァ-ヶー]{1,2}[.．。…]{1,6}|[.．。…]{1,6})/);if(im&&im[0].length<k3.length){const rest=normKey(k3.slice(im[0].length));if(state.norm&&state.norm[rest]!==undefined&&state.norm[rest]!==rest)return state.norm[rest]}for(let cut=k3.length-1;cut>=4;cut--){const pre=k3.slice(0,cut),tail=k3.slice(cut);if(!/^[.．。…！？!?、：；　 \t♡♥❤っ]*$/.test(tail))continue;if(state.norm&&state.norm[pre]!==undefined&&state.norm[pre]!==pre&&tail.length<=16)return state.norm[pre]}return null};
+  return `(() => {\n  const state={map:null,exactCache:new Map(),escapedCache:new Map()};\n  const load=fetch('/api/game-translation/${gameId}',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{state.map=d?.map||{};state.norm={};state.exactCache.clear();state.escapedCache.clear();try{for(const k in state.map){if(state.map[k]===k)continue;const n=normKey(k);if(n&&!(n in state.norm))state.norm[n]=state.map[k]}}catch{}}).catch(e=>{console.error('[雾灯翻译]',e);state.map={}});\n  const trimBoth=text=>typeof text==='string'?text.replace(/^[\\u3000\\s]+|[\\u3000\\s]+$/g,''):text;const normKey=text=>{if(typeof text!=='string')return text;const s=clean(text).replace(/[.．。…]{2,}/g,'…');return s.replace(/^[　「『"'（(【[]+/,'').replace(/[\\u005d　」』"'.…！？。，、：；,!?）)】♡♥❤]+$/,'').trim()};const clean=text=>trimBoth(String(text).replace(controls,''));const exact=text=>{if(typeof text!=='string'||!state.map)return text;if(state.exactCache.has(text))return state.exactCache.get(text);const v=translatedValue(text);const out=v!==null?v:text;if(state.exactCache.size>=4096)state.exactCache.clear();state.exactCache.set(text,out);return out};\n  const controls=/((?:\\\\|\\x1b)(?:[A-Za-z]+(?:\\[[^\\]]*\\]|<[^>]*>)?|[{}.$|!><^#]))/gi;\n  const leadingControls=/^((?:(?:\\\\|\\x1b)(?:[A-Za-z]+(?:\\[[^\\]]*\\]|<[^>]*>)?|[{}.$|!><^]))+)/i;\n  const controlFree=text=>text.replace(controls,'');\n  const tvBase=key=>{if(Object.prototype.hasOwnProperty.call(state.map,key)&&state.map[key]!==key)return state.map[key];const k1=trimBoth(key),k2=clean(key);if(k1!==key&&Object.prototype.hasOwnProperty.call(state.map,k1)&&state.map[k1]!==k1)return state.map[k1];if(k2!==key&&Object.prototype.hasOwnProperty.call(state.map,k2)&&state.map[k2]!==k2)return state.map[k2];const k3=normKey(key);if(state.norm&&state.norm[k3]!==undefined&&state.norm[k3]!==key)return state.norm[k3];const im=k3.match(/^(?:[ぁ-んァ-ヶー]{1,2}[.．。…]{1,6}|[.．。…]{1,6})/);if(im&&im[0].length<k3.length){const rest=normKey(k3.slice(im[0].length));if(state.norm&&state.norm[rest]!==undefined&&state.norm[rest]!==rest)return state.norm[rest]}for(let cut=k3.length-1;cut>=4;cut--){const pre=k3.slice(0,cut),tail=k3.slice(cut);if(!/^[.．。…！？!?、：；　 \t♡♥❤っ]*$/.test(tail))continue;if(state.norm&&state.norm[pre]!==undefined&&state.norm[pre]!==pre&&tail.length<=16)return state.norm[pre]}return null};
   const stripBareTags=key=>key.replace(/<[^<>]{1,24}>/g,'');
-  const translatedValue=key=>{if(typeof key!=='string')return null;const v=tvBase(key);if(v!==null)return v;const im0=key.match(/^(?:[ぁ-んァ-ヶー]{1,3}[.．。…！!？?、]{1,6})/);if(im0){const rest0=key.slice(im0[0].length);if(rest0.length>=4&&controlFree(rest0)===rest0){const v0=tvBase(rest0);if(v0!==null)return im0[0]+v0}}if(key.indexOf('<')<0)return null;const bare=stripBareTags(key);if(bare===key)return null;const cands=[bare];const noLf=bare.replace(/\\\\n/g,'');if(noLf!==bare)cands.push(noLf);for(const c of cands){if(!c)continue;const v2=tvBase(c);if(v2!==null){const m=key.match(/^(?:<[^<>]{1,24}>|\\\\n|\\s)+/);return (m?m[0]:'')+v2}}return null};\n  const translateSegments=text=>{const parts=text.split(controls),plain=parts.filter((_,index)=>index%2===0).join('').replace(/\\n/g,'');const whole=translatedValue(plain);if(whole!==null){let used=false;return parts.map((part,index)=>{if(index%2)return part;if(!used&&part){used=true;return whole}return ''}).join('')}return parts.map((part,index)=>index%2?part:(translatedValue(part)??part)).join('')};\n  const translateBlock=text=>{const nl=String.fromCharCode(10),lines=text.split(nl),plainLines=lines.map(clean),wholeKeys=[text,lines.join(''),plainLines.join(nl),plainLines.join('')];for(const key of wholeKeys){const value=translatedValue(key);if(value!==null)return value}const out=[];for(let i=0;i<lines.length;){let matched=false;for(let end=lines.length;end>i;end--){const original=lines.slice(i,end),plain=plainLines.slice(i,end),keys=[original.join(nl),original.join(''),plain.join(nl),plain.join('')];let value=null;for(const key of keys){value=translatedValue(key);if(value!==null)break}if(value!==null){out.push(end===i+1&&plain[0]!==original[0]?translateSegments(original[0]):value);i=end;matched=true;break}}if(!matched){out.push(translateSegments(lines[i]));i++}}return out.join(nl)};\n  const looksExecutable=text=>typeof text==='string'&&/^[\\x20-\\x7e]+$/.test(text)&&/[A-Za-z_$]/.test(text)&&/(?:[+*/%<>=!&|?:]|\\s-\\s)/.test(text);\n  const escaped=text=>{if(typeof text!=='string'||!state.map||looksExecutable(text))return text;const rubyPlain=text.replace(/(?:\\\\|\\x1b)RB?\\[([^,\\]]+),[^\\]]*\\]/gi,'$1');if(rubyPlain!==text){const rubyExact=translatedValue(rubyPlain);if(rubyExact!==null)return rubyExact;const rubyTranslated=translateBlock(rubyPlain);if(rubyTranslated!==rubyPlain)return rubyTranslated}const direct=translatedValue(text);if(direct!==null)return direct;const normalized=text.replace(/\\\\n/g,'\\n');const normalizedValue=translatedValue(normalized);if(normalized!==text&&normalizedValue!==null)return normalizedValue.replace(/\\n/g,'\\\\n');const translated=translateBlock(normalized);return normalized!==text?translated.replace(/\\n/g,'\\\\n'):translated};\n  function install(){if(typeof Window_Base==='undefined')return;\n    if(typeof Game_Message!=='undefined'&&Game_Message.prototype.allText&&!Game_Message.prototype.allText.__mist){const original=Game_Message.prototype.allText;const wrapped=function(){return escaped(original.call(this))};wrapped.__mist=true;Game_Message.prototype.allText=wrapped}\n    if(typeof Window_Message!=='undefined'&&Window_Message.prototype.startMessage&&!Window_Message.prototype.startMessage.__mist){const original=Window_Message.prototype.startMessage;const wrapped=function(){const originalLines=globalThis.$gameMessage&&Array.isArray($gameMessage._texts)?$gameMessage._texts.slice():null;if(originalLines){const joined=originalLines.join(String.fromCharCode(10)),translated=translateBlock(joined);if(translated!==joined){$gameMessage._texts=[translated]}}return original.apply(this,arguments)};wrapped.__mist=true;Window_Message.prototype.startMessage=wrapped}\n    if(typeof Bitmap!=='undefined'&&Bitmap.prototype.drawText&&!Bitmap.prototype.drawText.__mist){const original=Bitmap.prototype.drawText;const wrapped=function(text,...args){return original.call(this,exact(text),...args)};wrapped.__mist=true;Bitmap.prototype.drawText=wrapped}\n    if(Window_Base.prototype.drawText&&!Window_Base.prototype.drawText.__mist){const original=Window_Base.prototype.drawText;const wrapped=function(text,...args){return original.call(this,exact(text),...args)};wrapped.__mist=true;Window_Base.prototype.drawText=wrapped}\n    if(Window_Base.prototype.drawTextEx&&!Window_Base.prototype.drawTextEx.__mist){const original=Window_Base.prototype.drawTextEx;const wrapped=function(text,...args){return original.call(this,escaped(text),...args)};wrapped.__mist=true;Window_Base.prototype.drawTextEx=wrapped}\n    /* mist-bridge: convertEscapeCharacters hook removed (plugins reuse it for logic args; message translation handled in startMessage) */\n    window.translateMessageBlock=translateBlock;console.info('[雾灯翻译] 显示层翻译已挂载');\n  }\n  window.__mistTranslateText=exact;window.__mistTranslateEscaped=escaped;window.__mistTranslationInstall=()=>load.then(install);window.addEventListener('load',()=>load.then(install),{once:true});\n})();`;
+  const translatedValue=key=>{if(typeof key!=='string')return null;const v=tvBase(key);if(v!==null)return v;const im0=key.match(/^(?:[ぁ-んァ-ヶー]{1,3}[.．。…！!？?、]{1,6})/);if(im0){const rest0=key.slice(im0[0].length);if(rest0.length>=4&&controlFree(rest0)===rest0){const v0=tvBase(rest0);if(v0!==null)return im0[0]+v0}}if(key.indexOf('<')<0)return null;const bare=stripBareTags(key);if(bare===key)return null;const cands=[bare];const noLf=bare.replace(/\\\\n/g,'');if(noLf!==bare)cands.push(noLf);for(const c of cands){if(!c)continue;const v2=tvBase(c);if(v2!==null){const m=key.match(/^(?:<[^<>]{1,24}>|\\\\n|\\s)+/);return (m?m[0]:'')+v2}}return null};\n  const translateSegments=text=>{const parts=text.split(controls),plain=parts.filter((_,index)=>index%2===0).join('').replace(/\\n/g,'');const whole=translatedValue(plain);if(whole!==null){let used=false;return parts.map((part,index)=>{if(index%2)return part;if(!used&&part){used=true;return whole}return ''}).join('')}return parts.map((part,index)=>index%2?part:(translatedValue(part)??part)).join('')};\n  const translateBlock=text=>{const nl=String.fromCharCode(10),lines=text.split(nl),plainLines=lines.map(clean),wholeKeys=[text,lines.join(''),plainLines.join(nl),plainLines.join('')];for(const key of wholeKeys){const value=translatedValue(key);if(value!==null)return value}const out=[];for(let i=0;i<lines.length;){let matched=false;for(let end=lines.length;end>i;end--){const original=lines.slice(i,end),plain=plainLines.slice(i,end),keys=[original.join(nl),original.join(''),plain.join(nl),plain.join('')];let value=null;for(const key of keys){value=translatedValue(key);if(value!==null)break}if(value!==null){out.push(end===i+1&&plain[0]!==original[0]?translateSegments(original[0]):value);i=end;matched=true;break}}if(!matched){out.push(translateSegments(lines[i]));i++}}return out.join(nl)};\n  const looksExecutable=text=>typeof text==='string'&&/^[\\x20-\\x7e]+$/.test(text)&&/[A-Za-z_$]/.test(text)&&/(?:[+*/%<>=!&|?:]|\\s-\\s)/.test(text);\n  const escaped=text=>{if(typeof text!=='string'||!state.map||looksExecutable(text))return text;if(state.escapedCache.has(text))return state.escapedCache.get(text);const save=v=>{if(state.escapedCache.size>=4096)state.escapedCache.clear();state.escapedCache.set(text,v);return v};const rubyPlain=text.replace(/(?:\\\\|\\x1b)RB?\\[([^,\\]]+),[^\\]]*\\]/gi,'$1');if(rubyPlain!==text){const rubyExact=translatedValue(rubyPlain);if(rubyExact!==null)return save(rubyExact);const rubyTranslated=translateBlock(rubyPlain);if(rubyTranslated!==rubyPlain)return save(rubyTranslated)}const direct=translatedValue(text);if(direct!==null)return save(direct);const normalized=text.replace(/\\\\n/g,'\\n');const normalizedValue=translatedValue(normalized);if(normalized!==text&&normalizedValue!==null)return save(normalizedValue.replace(/\\n/g,'\\\\n'));const translated=translateBlock(normalized);return save(normalized!==text?translated.replace(/\\n/g,'\\\\n'):translated)};\n  function install(){if(typeof Window_Base==='undefined')return;\n    if(typeof Game_Message!=='undefined'&&Game_Message.prototype.allText&&!Game_Message.prototype.allText.__mist){const original=Game_Message.prototype.allText;const wrapped=function(){return escaped(original.call(this))};wrapped.__mist=true;Game_Message.prototype.allText=wrapped}\n    if(typeof Window_Message!=='undefined'&&Window_Message.prototype.startMessage&&!Window_Message.prototype.startMessage.__mist){const original=Window_Message.prototype.startMessage;const wrapped=function(){const originalLines=globalThis.$gameMessage&&Array.isArray($gameMessage._texts)?$gameMessage._texts.slice():null;if(originalLines){const joined=originalLines.join(String.fromCharCode(10)),translated=translateBlock(joined);if(translated!==joined){$gameMessage._texts=[translated]}}return original.apply(this,arguments)};wrapped.__mist=true;Window_Message.prototype.startMessage=wrapped}\n    if(typeof Bitmap!=='undefined'&&Bitmap.prototype.drawText&&!Bitmap.prototype.drawText.__mist){const original=Bitmap.prototype.drawText;const wrapped=function(text,...args){return original.call(this,exact(text),...args)};wrapped.__mist=true;Bitmap.prototype.drawText=wrapped}\n    if(Window_Base.prototype.drawText&&!Window_Base.prototype.drawText.__mist){const original=Window_Base.prototype.drawText;const wrapped=function(text,...args){return original.call(this,exact(text),...args)};wrapped.__mist=true;Window_Base.prototype.drawText=wrapped}\n    if(Window_Base.prototype.drawTextEx&&!Window_Base.prototype.drawTextEx.__mist){const original=Window_Base.prototype.drawTextEx;const wrapped=function(text,...args){return original.call(this,escaped(text),...args)};wrapped.__mist=true;Window_Base.prototype.drawTextEx=wrapped}\n    /* mist-bridge: convertEscapeCharacters hook removed (plugins reuse it for logic args; message translation handled in startMessage) */\n    window.translateMessageBlock=translateBlock;console.info('[雾灯翻译] 显示层翻译已挂载');\n  }\n  window.__mistTranslateText=exact;window.__mistTranslateEscaped=escaped;window.__mistTranslationInstall=()=>load.then(install);window.addEventListener('load',()=>load.then(install),{once:true});\n})();`;
 }
 function mvSaveBridge(gameId) {
   const base=`/api/game-saves/${gameId}`;
@@ -392,7 +480,7 @@ function mvSaveBridge(gameId) {
 }
 function saveBridge(gameId) {
   const base=`/api/game-saves/${gameId}`;
-  return `(() => {\n  const base=${JSON.stringify(base)};\n  let names=new Set(),installed=false,canSave=true;\n  const berr=m=>{const e=new Error(m);e.__mistBridge=true;return e};\n  const notifyReadonly=()=>{try{window.parent&&window.parent.postMessage({type:'mist-save-registration-required'},'*')}catch{}};\n  const ready=fetch(base,{cache:'no-store'}).then(r=>{if(!r.ok)throw berr('存档列表读取失败');return r.json()}).then(d=>{canSave=d.canSave!==false;names=new Set(d.saves.map(x=>x.name))});\n  const decode=buffer=>new TextDecoder().decode(buffer);\n  const encode=text=>new TextEncoder().encode(text);\n  const convert=typeof Fossil!=='undefined'&&typeof Fossil.convertFileIdToFileNameIfItWasNotPassedInRight==='function'?name=>{try{return Fossil.convertFileIdToFileNameIfItWasNotPassedInRight(name)}catch(e){return name}}:name=>name;\n  function install(force){\n    if((installed&&!force)||typeof StorageManager==='undefined')return; installed=true;\n    StorageManager.saveZip=async function(name,zip){name=convert(name);await ready;if(!canSave){notifyReadonly();throw berr('游客只能读取 NAS 存档，请注册后保存独立进度')}const r=await fetch(base+'/'+encodeURIComponent(name),{method:'PUT',headers:{'Content-Type':'application/octet-stream'},body:encode(zip)});if(!r.ok)throw berr(await r.text());names.add(name)};StorageManager.saveZip.__mistBridge=true;\n    StorageManager.loadZip=async function(name){name=convert(name);await ready;const r=await fetch(base+'/'+encodeURIComponent(name),{cache:'no-store'});if(r.status===404)return null;if(!r.ok)throw berr(await r.text());return decode(await r.arrayBuffer())};StorageManager.loadZip.__mistBridge=true;\n    StorageManager.exists=function(name){name=convert(name);return names.has(name)};StorageManager.exists.__mistBridge=true;\n    StorageManager.remove=async function(name){name=convert(name);await ready;if(!canSave){notifyReadonly();throw berr('游客不能删除 NAS 存档，请注册后管理独立进度')}const r=await fetch(base+'/'+encodeURIComponent(name),{method:'DELETE'});if(!r.ok)throw berr(await r.text());names.delete(name)};StorageManager.remove.__mistBridge=true;\n    window.__mistClearSaveCache=async function(){try{await localforage.clear()}catch{}for(const key of Object.keys(localStorage)){if(/^rmmzsave[.:]/i.test(key))localStorage.removeItem(key)}return true};\n    ready.then(()=>console.info('[雾灯存档] 已连接 SMB 存档，共 '+names.size+' 个')).catch(e=>console.error('[雾灯存档]',e));\n  }\n  window.__mistSaveInstall=install;\n  window.addEventListener('load',install,{once:true});\n})();`;
+  return `(() => {\n  const base=${JSON.stringify(base)};\n  let names=new Set(),installed=false,canSave=true,synced=false;\n  const berr=m=>{const e=new Error(m);e.__mistBridge=true;return e};\n  const notifyReadonly=()=>{try{window.parent&&window.parent.postMessage({type:'mist-save-registration-required'},'*')}catch{}};\n  // mist: MZ 启动阶段（ConfigManager.load / DataManager.isAnySavefileExists）会同步调用 StorageManager.exists，\n  // 先尝试同步 XHR 预填存档名集合消除竞态，失败再回退异步 fetch。\n  try{const x=new XMLHttpRequest();x.open('GET',base,false);x.send(null);if(x.status>=200&&x.status<300){const d=JSON.parse(x.responseText);canSave=d.canSave!==false;names=new Set((d.saves||[]).map(s=>s.name));synced=true}}catch{}\n  const ready=synced?Promise.resolve():fetch(base,{cache:'no-store'}).then(r=>{if(!r.ok)throw berr('存档列表读取失败');return r.json()}).then(d=>{canSave=d.canSave!==false;names=new Set((d.saves||[]).map(x=>x.name));synced=true});\n  const decode=buffer=>new TextDecoder().decode(buffer);\n  const encode=text=>new TextEncoder().encode(text);\n  const convert=typeof Fossil!=='undefined'&&typeof Fossil.convertFileIdToFileNameIfItWasNotPassedInRight==='function'?name=>{try{return Fossil.convertFileIdToFileNameIfItWasNotPassedInRight(name)}catch(e){return name}}:name=>name;\n  function install(force){\n    if((installed&&!force)||typeof StorageManager==='undefined')return; installed=true;\n    StorageManager.saveZip=async function(name,zip){name=convert(name);await ready;if(!canSave){notifyReadonly();throw berr('游客只能读取 NAS 存档，请注册后保存独立进度')}const r=await fetch(base+'/'+encodeURIComponent(name),{method:'PUT',headers:{'Content-Type':'application/octet-stream'},body:encode(zip)});if(!r.ok)throw berr(await r.text());names.add(name)};StorageManager.saveZip.__mistBridge=true;\n    StorageManager.loadZip=async function(name){name=convert(name);await ready;const r=await fetch(base+'/'+encodeURIComponent(name),{cache:'no-store'});if(r.status===404)return null;if(!r.ok)throw berr(await r.text());return decode(await r.arrayBuffer())};StorageManager.loadZip.__mistBridge=true;\n    StorageManager.exists=function(name){name=convert(name);return names.has(name)};StorageManager.exists.__mistBridge=true;\n    StorageManager.remove=async function(name){name=convert(name);await ready;if(!canSave){notifyReadonly();throw berr('游客不能删除 NAS 存档，请注册后管理独立进度')}const r=await fetch(base+'/'+encodeURIComponent(name),{method:'DELETE'});if(!r.ok)throw berr(await r.text());names.delete(name)};StorageManager.remove.__mistBridge=true;\n    window.__mistClearSaveCache=async function(){try{await localforage.clear()}catch{}for(const key of Object.keys(localStorage)){if(/^rmmzsave[.:]/i.test(key))localStorage.removeItem(key)}return true};\n    ready.then(()=>console.info('[雾灯存档] 已连接 SMB 存档，共 '+names.size+' 个')).catch(e=>console.error('[雾灯存档]',e));\n  }\n  window.__mistSaveInstall=install;\n  window.addEventListener('load',install,{once:true});\n})();`;
 }
 function protectedMzDatabaseCompat(source,wasm){
   const signature=/DataManager\.onXhrLoad\s*=/.test(source)&&/require\s*\(\s*['"]fs['"]\s*\)/.test(source)&&/require\s*\(\s*['"]path['"]\s*\)/.test(source)&&/rmmz_core\.dat/.test(source)&&/WebAssembly\.Instance/.test(source)&&/Buffer\.from\s*\(\s*c\.data\s*,\s*['"]base64['"]\s*\)/.test(source)&&/137\s*\^\s*\(\s*t\s*&\s*255\s*\)/.test(source)&&/exports\.(?:_?process)/.test(source);
@@ -407,7 +495,7 @@ function protectedMvDatabaseCompat(source){
   return `\n;(() => {\n  const decode=(src,payload)=>{const raw=atob(payload),bytes=Uint8Array.from(raw,c=>c.charCodeAt(0)),name=src.replace('.json','');let t=0;for(let i=0;i<name.length;i++)t=((t<<5)-t+name.charCodeAt(i))|0;const fk=(127|(t&255))&~(127&(t&255));let last=fk;for(let i=bytes.length-1;i>=0;i--){const c=(fk|33)&~(fk&33),m=i%128,p=((last<<4)|(last>>>2))&~((last<<4)&(last>>>2)),k=((((c+m+p)|200)&~((c+m+p)&200))+39)&255,v=(bytes[i]|k)&~(bytes[i]&k);bytes[i]=v;last=v}return JSON.parse(new TextDecoder().decode(bytes).replace(/^\\uFEFF/,'').trim())};\n  DataManager.loadDataFile=function(name,src){const xhr=new XMLHttpRequest(),url='data/'+src;xhr.open('GET',url);xhr.overrideMimeType('application/json');xhr.onload=function(){if(xhr.status>=400){DataManager._errorUrl=url;return}try{const wrapped=JSON.parse(xhr.responseText),value=wrapped&&typeof wrapped.data==='string'?decode(src,wrapped.data):wrapped;window[name]=value;DataManager.onLoad(value)}catch(error){DataManager._errorUrl=url;console.error('[雾灯数据库兼容] '+src,error)}};xhr.onerror=function(){DataManager._errorUrl=url};window[name]=null;xhr.send()};\n  window.__mistProtectedMvDatabase=true;\n})();\n`;
 }
 function startupDiagnostics(gameId) {
-  return `(() => {\n  if(window.__mistDiagnostics)return;const state=window.__mistDiagnostics={gameId:${JSON.stringify(gameId)},startedAt:new Date().toISOString(),scripts:[],errors:[],rejections:[],resources:[]};\n  const clean=x=>x==null?null:String(x).slice(0,2000),record=(list,value)=>{list.push(value);if(list.length>30)list.shift()};\n  addEventListener('error',e=>{const item={time:new Date().toISOString(),message:clean(e.message),file:clean(e.filename),line:e.lineno,column:e.colno,stack:clean(e.error?.stack)};record(state.errors,item);console.error('[雾灯启动诊断:error]',JSON.stringify(item))},true);\n  addEventListener('unhandledrejection',e=>{const item={time:new Date().toISOString(),reason:clean(e.reason?.stack||e.reason)};record(state.rejections,item);console.error('[雾灯启动诊断:promise]',JSON.stringify(item))});\n  new MutationObserver(records=>{for(const r of records)for(const node of r.addedNodes)if(node.tagName==='SCRIPT'){const item={src:node.src||'[inline]',state:'added',time:new Date().toISOString()};record(state.scripts,item);node.addEventListener('load',()=>item.state='loaded');node.addEventListener('error',()=>item.state='error')}}).observe(document.documentElement,{childList:true,subtree:true});\n  const snapshot=()=>{let databaseLoaded=null;try{databaseLoaded=typeof DataManager!=='undefined'&&DataManager.isDatabaseLoaded()}catch(error){databaseLoaded='error: '+error.message}const canvas=document.querySelector('canvas'),printer=document.querySelector('#errorPrinter');return {type:'mist-diagnostic',time:new Date().toISOString(),ageSeconds:Math.round((Date.now()-Date.parse(state.startedAt))/1000),documentReady:document.readyState,scene:typeof SceneManager!=='undefined'?SceneManager._scene?.constructor?.name:null,nextScene:typeof SceneManager!=='undefined'?SceneManager._nextScene?.constructor?.name:null,sceneStopped:typeof SceneManager!=='undefined'?!!SceneManager._stopped:null,dataErrorUrl:typeof DataManager!=='undefined'?DataManager._errorUrl:null,databaseLoaded,databases:{system:typeof $dataSystem!=='undefined'&&!!$dataSystem,mapInfos:typeof $dataMapInfos!=='undefined'&&!!$dataMapInfos,commonEvents:typeof $dataCommonEvents!=='undefined'&&!!$dataCommonEvents},canvas:canvas?{width:canvas.width,height:canvas.height,connected:canvas.isConnected}:null,errorPrinter:clean(printer?.textContent),plugins:typeof $plugins!=='undefined'?{total:$plugins.length,enabled:$plugins.filter(x=>x.status).length,extractor:$plugins.find(x=>x.name==='DRS_AllDataExtractor')||null}:null,lastScripts:state.scripts.slice(-15),errors:state.errors,rejections:state.rejections,performance:performance.getEntriesByType('resource').slice(-30).map(x=>({name:x.name.split('/').slice(-3).join('/'),duration:Math.round(x.duration),bytes:x.transferSize||x.encodedBodySize||0}))};};\n  window.__mistDiagnosticSnapshot=snapshot;setInterval(()=>{const data=snapshot();parent?.postMessage(data,'*');if(data.ageSeconds%10<2)console.info('[雾灯启动诊断]',JSON.stringify(data))},2000);\n})();\n`;
+  return `(() => {\n  if(window.__mistDiagnostics)return;const state=window.__mistDiagnostics={gameId:${JSON.stringify(gameId)},startedAt:new Date().toISOString(),scripts:[],errors:[],rejections:[],resources:[]};\n  const clean=x=>x==null?null:String(x).slice(0,2000),record=(list,value)=>{list.push(value);if(list.length>30)list.shift()};\n  addEventListener('error',e=>{const item={time:new Date().toISOString(),message:clean(e.message),file:clean(e.filename),line:e.lineno,column:e.colno,stack:clean(e.error?.stack)};record(state.errors,item);console.error('[雾灯启动诊断:error]',JSON.stringify(item))},true);\n  addEventListener('unhandledrejection',e=>{const item={time:new Date().toISOString(),reason:clean(e.reason?.stack||e.reason)};record(state.rejections,item);console.error('[雾灯启动诊断:promise]',JSON.stringify(item))});\n  new MutationObserver(records=>{for(const r of records)for(const node of r.addedNodes)if(node.tagName==='SCRIPT'){const item={src:node.src||'[inline]',state:'added',time:new Date().toISOString()};record(state.scripts,item);node.addEventListener('load',()=>item.state='loaded');node.addEventListener('error',()=>item.state='error')}}).observe(document.documentElement,{childList:true,subtree:true});\n  const snapshot=()=>{let databaseLoaded=null;try{databaseLoaded=typeof DataManager!=='undefined'&&DataManager.isDatabaseLoaded()}catch(error){databaseLoaded='error: '+error.message}const canvas=document.querySelector('canvas'),printer=document.querySelector('#errorPrinter');return {type:'mist-diagnostic',time:new Date().toISOString(),ageSeconds:Math.round((Date.now()-Date.parse(state.startedAt))/1000),documentReady:document.readyState,scene:typeof SceneManager!=='undefined'?SceneManager._scene?.constructor?.name:null,nextScene:typeof SceneManager!=='undefined'?SceneManager._nextScene?.constructor?.name:null,sceneStopped:typeof SceneManager!=='undefined'?!!SceneManager._stopped:null,dataErrorUrl:typeof DataManager!=='undefined'?DataManager._errorUrl:null,databaseLoaded,databases:{system:typeof $dataSystem!=='undefined'&&!!$dataSystem,mapInfos:typeof $dataMapInfos!=='undefined'&&!!$dataMapInfos,commonEvents:typeof $dataCommonEvents!=='undefined'&&!!$dataCommonEvents},canvas:canvas?{width:canvas.width,height:canvas.height,connected:canvas.isConnected}:null,errorPrinter:clean(printer?.textContent),plugins:typeof $plugins!=='undefined'?{total:$plugins.length,enabled:$plugins.filter(x=>x.status).length,extractor:$plugins.find(x=>x.name==='DRS_AllDataExtractor')||null}:null,lastScripts:state.scripts.slice(-15),errors:state.errors,rejections:state.rejections,performance:performance.getEntriesByType('resource').slice(-30).map(x=>({name:x.name.split('/').slice(-3).join('/'),duration:Math.round(x.duration),bytes:x.transferSize||x.encodedBodySize||0}))};};\n  window.__mistDiagnosticSnapshot=snapshot;const diagTimer=setInterval(()=>{const data=snapshot();parent?.postMessage(data,'*');if(data.ageSeconds%10<2)console.info('[雾灯启动诊断]',JSON.stringify(data));if(window.__mistGameReadySent)clearInterval(diagTimer)},2000);\n})();\n`;
 }
 function mistTitleVideoTag(gameId) {
   const url = '/games/' + gameId + '/@mist/title_fire.mp4', NL = String.fromCharCode(10);
@@ -450,7 +538,7 @@ function mistTitleVideoTag(gameId) {
   lines.push('      }');
   lines.push('    }');
   lines.push('  } catch(e) {}');
-  lines.push('}, 100);');
+  lines.push('}, 250);');
   lines.push('})();</script>');
   return lines.join(NL);
 }
@@ -493,9 +581,9 @@ function capabilities(user){const admin=user.role==='admin',registered=user.role
 function currentUser(req){try{const token=parseCookies(req)[AUTH_COOKIE];if(!token)return null;const [payload,signature]=token.split('.'),expected=sign(payload);if(!signature||signature.length!==expected.length||!crypto.timingSafeEqual(Buffer.from(signature),Buffer.from(expected)))return null;const data=JSON.parse(Buffer.from(payload,'base64url'));if(data.exp<Math.floor(Date.now()/1000)||!['admin','user','guest'].includes(data.role)||data.role==='guest'&&data.guestVersion!==settings.guestAccess.sessionVersion)return null;if(data.role==='user'){const account=users.accounts.find(x=>x.id===data.accountId&&x.status!=='pending');return account?{id:account.id,username:account.username,role:'user'}:null}return{username:data.role==='admin'?authConfig().adminUsername:'guest',role:data.role}}catch{return null}}
 function sessionCookie(token,maxAge=AUTH_TTL){return `${AUTH_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`}
 function sendAuth(res,user,status=200){const body=Buffer.from(JSON.stringify({user:capabilities(user)}));res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Content-Length':body.length,'Cache-Control':'no-store','Set-Cookie':sessionCookie(issueSession(user))});res.end(body)}
-function passwordValid(password){const auth=authConfig(),actual=crypto.scryptSync(String(password||''),auth.adminPasswordSalt||'',64),expected=Buffer.from(auth.adminPasswordHash||'','hex');return expected.length===actual.length&&crypto.timingSafeEqual(actual,expected)}
-function accountPasswordValid(account,password){const actual=crypto.scryptSync(String(password||''),account.passwordSalt,64),expected=Buffer.from(account.passwordHash,'hex');return expected.length===actual.length&&crypto.timingSafeEqual(actual,expected)}
-function guestPasswordValid(password){const guest=settings.guestAccess,actual=crypto.scryptSync(String(password||''),guest.passwordSalt,64),expected=Buffer.from(guest.passwordHash,'hex');return expected.length===actual.length&&crypto.timingSafeEqual(actual,expected)}
+async function passwordValid(password){const auth=authConfig(),actual=await scryptAsync(String(password||''),auth.adminPasswordSalt||'',64),expected=Buffer.from(auth.adminPasswordHash||'','hex');return expected.length===actual.length&&crypto.timingSafeEqual(actual,expected)}
+async function accountPasswordValid(account,password){const actual=await scryptAsync(String(password||''),account.passwordSalt,64),expected=Buffer.from(account.passwordHash,'hex');return expected.length===actual.length&&crypto.timingSafeEqual(actual,expected)}
+async function guestPasswordValid(password){const guest=settings.guestAccess,actual=await scryptAsync(String(password||''),guest.passwordSalt,64),expected=Buffer.from(guest.passwordHash,'hex');return expected.length===actual.length&&crypto.timingSafeEqual(actual,expected)}
 function usernameKey(value){return String(value||'').trim().toLocaleLowerCase('zh-CN')}
 
 /* ── 登录限流：frp TCP 转发下外部请求源地址都是 127.0.0.1，因此按「作用域+用户名」计数 ── */
@@ -594,20 +682,31 @@ async function prepareLauncherOverlay(game,source,launcher){
     launcher.cachedFile=`launcher/${launcher.file}`;return launcher;
   }finally{await Promise.all([fsp.rm(tmp,{recursive:true,force:true}),fsp.rm(backup,{recursive:true,force:true})])}
 }
-async function overlayRootFor(game){if(game.launcher?.kind!=='enigma')return null;const root=path.resolve(LAUNCHER_OVERLAY_DIR,game.id,'overlay',game.webRoot||'.'),stat=await fsp.stat(root).catch(()=>null);return stat?.isDirectory()?root:null}
+const _overlayRootCache = new Map();
+async function overlayRootFor(game){
+  if(game.launcher?.kind!=='enigma')return null;
+  const now=Date.now(),cached=_overlayRootCache.get(game.id);
+  if(cached&&cached.exp>now)return cached.root;
+  const root=path.resolve(LAUNCHER_OVERLAY_DIR,game.id,'overlay',game.webRoot||'.'),stat=await fsp.stat(root).catch(()=>null);
+  const resolved=stat?.isDirectory()?root:null;
+  _overlayRootCache.set(game.id,{root:resolved,exp:now+TTL_MS});
+  return resolved;
+}
 async function resourceRootFor(game,sub,baseRoot){const overlay=await overlayRootFor(game);if(!overlay)return baseRoot;const target=safeJoin(overlay,sub);return target&&(await fsp.stat(target).catch(()=>null))?.isFile()?overlay:baseRoot}
 async function listDirectory(dir,type='game') {
   const root=type==='recollection'?RECOLLECTION_ROOT:config.sourceRoot,resolved=await resolveLibrarySource(dir||root,type);
   const entries = await fsp.readdir(resolved, { withFileTypes:true }),addedPaths=new Set(games.filter(g=>(g.type||'game')===type).map(g=>sourcePathKey(g.sourcePath)));
-  const folders=[];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const full=path.join(resolved, entry.name),stat=await fsp.stat(full).catch(()=>null);
-    const direct=await fsp.stat(path.join(full,'index.html')).catch(()=>null);
+  const dirEntries = entries.filter(e => e.isDirectory());
+  const folders = await runBatch(dirEntries, 12, async (entry) => {
+    const full=path.join(resolved, entry.name);
+    const [stat, direct] = await Promise.all([
+      fsp.stat(full).catch(()=>null),
+      fsp.stat(path.join(full,'index.html')).catch(()=>null),
+    ]);
     const nested=!direct?await fsp.stat(path.join(full,type==='game'?'www':'web','index.html')).catch(()=>null):null;
     const krkr=type==='game'&&!direct&&!nested?await detectKrkrProject(full):null;
-    folders.push({name:entry.name,path:full,playable:Boolean(direct?.isFile()||nested?.isFile()||krkr),engine:krkr?.engine||null,added:addedPaths.has(sourcePathKey(full)),modifiedAt:(stat?.mtime||new Date(0)).toISOString()});
-  }
+    return {name:entry.name,path:full,playable:Boolean(direct?.isFile()||nested?.isFile()||krkr),engine:krkr?.engine||null,added:addedPaths.has(sourcePathKey(full)),modifiedAt:(stat?.mtime||new Date(0)).toISOString()};
+  });
   folders.sort((a,b)=>a.name.localeCompare(b.name,'zh-CN',{numeric:true}));
   // 任意地址可浏览：上级目录不再限制在根目录内；到磁盘/共享根即止。
   const parentPath=path.win32.dirname(resolved);
@@ -641,20 +740,47 @@ async function selectedTranslation(sourceDir,file) {
   if(typeof file!=='string'||path.basename(file)!==file||file.includes('..')||!/\.jsony?$/i.test(file))throw Object.assign(new Error('翻译文件路径无效'),{status:400});
   const found=(await translationCandidates(sourceDir)).find(x=>x.file===file);if(!found)throw Object.assign(new Error('所选文件不是有效翻译 JSON'),{status:400});return found;
 }
+const _translationMapCache = new Map();
 async function translationMap(game) {
-  const source=await resolveSource(game.sourcePath),info=game.translation?.file?await selectedTranslation(source,game.translation.file).catch(()=>null):null;if(!info)return null;
-  const raw=parseTranslationJson(await fsp.readFile(path.join(source,info.file),'utf8')),map={};
+  const fileName = game.translation?.file;
+  if (typeof fileName !== 'string' || !fileName || path.basename(fileName) !== fileName || fileName.includes('..') || !/\.jsony?$/i.test(fileName)) return null;
+  const source = await resolveSource(game.sourcePath);
+  const fullPath = path.join(source, fileName);
+  const stat = await fsp.stat(fullPath).catch(() => null);
+  if (!stat?.isFile() || stat.size > 20 * 1024 * 1024) return null;
+  const extraPath = TRANSLATION_EXTRA_FILES.get(game.id);
+  const extraStat = extraPath ? await fsp.stat(extraPath).catch(() => null) : null;
+  const cacheKey = `${fullPath}|${stat.size}|${stat.mtimeMs}|${extraStat ? `${extraStat.size}:${extraStat.mtimeMs}` : ''}`;
+  const cached = _translationMapCache.get(game.id);
+  if (cached && cached.key === cacheKey) return cached;
+  let raw;
+  try { raw = parseTranslationJson(await fsp.readFile(fullPath, 'utf8')); } catch { return null; }
+  if (!raw || Array.isArray(raw) || typeof raw !== 'object') return null;
+  const pairs = Object.entries(raw).filter(([k, v]) => typeof k === 'string' && typeof v === 'string' && k && v);
+  const validEntries = pairs.filter(([k, v]) => k !== v).length;
+  if (pairs.length < 10 || validEntries < 1) return null;
+  const info = { file: fileName, entries: validEntries, bytes: stat.size, updatedAt: stat.mtime.toISOString() };
+  const map = {};
   const rubyCount=k=>{const m=String(k).match(/\{[^{}|]+\|[^{}]+\}/g);return m?m.length:0};
   const rubyFix=(s,n)=>{if(typeof s!=='string'||s.indexOf('|')<0)return s;const g=[];let t=s.replace(/\{[^{}]*\}/g,m=>{g.push(m);return '\u0000'+(g.length-1)+'\u0000'});t=t.replace(/([^{}|【】「」『』（）()\[\]、。，,．\s\u3000…！？!?]+)\|([^{}|【】「」『』（）()\[\]、。，,．\s\u3000…！？!?]+)\}/g,(m,a,b)=>'{'+a+'|'+b+'}');t=t.replace(/\{([^{}|【】「」『』（）()\[\]、。，,．\s\u3000…！？!?]+)\|([^{}|【】「」『』（）()\[\]、。，,．\s\u3000…！？!?]+)(?=[【】「」『』（）()\[\]、。，,．\s\u3000…！？!?]|$)/g,(m,a,b)=>'{'+a+'|'+b+'}');if(n>0&&t.indexOf('|')>=0&&t.indexOf('{')<0){t=t.replace(/([^{}|【】「」『』（）()\[\]、。，,．\s\u3000…！？!?]+)\|([^{}|【】「」『』（）()\[\]、。，,．\s\u3000…！？!?]+)(?=[【】「」『』（）()\[\]、。，,．\s\u3000…！？!?]|$)/g,(m,a,b)=>'{'+a+'|'+b+'}')}return t.replace(/\u0000(\d+)\u0000/g,(m,i)=>g[+i])};
   for(const [key,value] of Object.entries(raw))if(typeof key==='string'&&typeof value==='string'&&key&&value&&key!==value){const v2=rubyFix(value,rubyCount(key));map[key]=v2;const k2=rubyFix(key,0);if(k2!==key&&!(k2 in map))map[k2]=v2;}
-  const extraPath=TRANSLATION_EXTRA_FILES.get(game.id);
   if(extraPath){
     try{
       const extra=JSON.parse((await fsp.readFile(extraPath,'utf8')).replace(/^\uFEFF/,''));
       for(const [key,value] of Object.entries(extra))if(typeof key==='string'&&typeof value==='string'&&key&&value&&key!==value&&!Object.prototype.hasOwnProperty.call(map,key))map[key]=value;
     }catch(e){console.error('[雾灯翻译] 补充翻译加载失败',extraPath,e.message)}
   }
-  return {info:{...info,entries:Object.keys(map).length},map};
+  const result = { info: { ...info, entries: Object.keys(map).length }, map };
+  const jsonBuf = Buffer.from(JSON.stringify(result));
+  const gzipBuf = await gzipBuffer(jsonBuf);
+  const etag = contentEtag(jsonBuf);
+  const entry = { key: cacheKey, result, jsonBuf, gzipBuf, etag };
+  if (_translationMapCache.size >= 32) {
+    const oldest = _translationMapCache.keys().next().value;
+    if (oldest !== undefined) _translationMapCache.delete(oldest);
+  }
+  _translationMapCache.set(game.id, entry);
+  return entry;
 }
 async function attachTranslation(game) {
   const source=await resolveSource(game.sourcePath);if(Object.hasOwn(game,'translationSelection')){if(game.translationSelection===null){game.translation=null;return}const chosen=await selectedTranslation(source,game.translationSelection).catch(()=>null);game.translation=chosen?{...chosen,enabled:true}:null;return}
@@ -679,26 +805,36 @@ function coverPriority(rel) {
   return 4;
 }
 async function findCoverCandidates(root,limit=80) {
-  const found=[];
+  const jobs=[];
   for(const dirRel of COVER_DIRS){
     const dir=path.join(root,...dirRel.split('/'));
     const entries=await fsp.readdir(dir,{withFileTypes:true}).catch(()=>[]);
     for(const entry of entries){
       if(!entry.isFile() || !IMAGE_EXT.test(entry.name)) continue;
-      const rel=`${dirRel}/${entry.name}`;
-      const stat=await fsp.stat(path.join(dir,entry.name)).catch(()=>null);
-      if(stat) found.push({path:rel,size:stat.size,encrypted:/\.(rpgmvp|png_)$/i.test(entry.name),priority:coverPriority(rel)});
-      if(found.length>=250) break;
+      jobs.push({dir,dirRel,name:entry.name});
+      if(jobs.length>=250) break;
     }
+    if(jobs.length>=250) break;
   }
-  return found.sort((a,b)=>a.priority-b.priority || b.size-a.size || a.path.localeCompare(b.path)).slice(0,limit).map(({priority,...x})=>x);
+  const items = await runBatch(jobs, 12, async ({dir,dirRel,name}) => {
+    const rel=`${dirRel}/${name}`;
+    const stat=await fsp.stat(path.join(dir,name)).catch(()=>null);
+    return stat ? {path:rel,size:stat.size,encrypted:/\.(rpgmvp|png_)$/i.test(name),priority:coverPriority(rel)} : null;
+  });
+  return items.filter(Boolean).sort((a,b)=>a.priority-b.priority || b.size-a.size || a.path.localeCompare(b.path)).slice(0,limit).map(({priority,...x})=>x);
 }
 const _encryptionKeysCache=new Map();
 async function encryptionKeys(root) {
   const cached=_encryptionKeysCache.get(root);
   if(cached)return cached;
   const keys=[];
-  try {const system=JSON.parse((await fsp.readFile(path.join(root,'data','System.json'),'utf8')).replace(/^\uFEFF/,'')),key=String(system.encryptionKey||'');if(/^[0-9a-f]{32}$/i.test(key))keys.push(Buffer.from(key,'hex'))}catch{}
+  try {
+    const dgKey = await loadEncryptionKey(root);
+    if (dgKey && /^[0-9a-f]{32}$/i.test(dgKey)) keys.push(Buffer.from(dgKey, 'hex'));
+  } catch {}
+  if (keys.length === 0) {
+    try {const system=JSON.parse((await fsp.readFile(path.join(root,'data','System.json'),'utf8')).replace(/^\uFEFF/,'')),key=String(system.encryptionKey||'');if(/^[0-9a-f]{32}$/i.test(key))keys.push(Buffer.from(key,'hex'))}catch{}
+  }
   // mist: System.json 自带合法 key 时直接使用，跳过目录扫描——扫描要读 img/system+titles1+titles2
   // 各前 80 个加密文件（可超 100MB SMB 读取），每次未命中缓存都会触发，造成图片加载线性变慢。
   if(keys.length===0){
@@ -720,17 +856,56 @@ function decryptedImage(output){if(validPngHeader(output))return{output,type:'im
 function decryptRpgImage(encrypted,keys=[]){
   if(encrypted.length<49||!encrypted.subarray(0,16).equals(RPG_HEADER))return null;const body=encrypted.subarray(16),candidates=[...keys,Buffer.from(body.subarray(0,16).map((byte,index)=>byte^PNG_HEADER[index]))],seen=new Set();for(const actualKey of candidates){const id=actualKey.toString('hex');if(seen.has(id))continue;seen.add(id);const output=Buffer.from(body);for(let i=0;i<16;i++)output[i]^=actualKey[i];const image=decryptedImage(output);if(image)return image}return null
 }
+async function coverThumbWebp(file, stat, rawImageBuf = null) {
+  const hash = crypto.createHash('sha1').update(`${file}|${stat.size}|${stat.mtimeMs}`).digest('hex').slice(0, 24);
+  const outFile = path.join(COVER_THUMB_DIR, `${hash}.webp`);
+  const hit = await fsp.readFile(outFile).catch(() => null);
+  if (hit && hit.length) return hit;
+  let task = _coverThumbInFlight.get(outFile);
+  if (!task) {
+    task = runCoverThumbTask(async () => {
+      const again = await fsp.readFile(outFile).catch(() => null);
+      if (again && again.length) return again;
+      const srcBuf = rawImageBuf || await fsp.readFile(file);
+      return await transcodePngToWebp(srcBuf, outFile, { ffmpeg: FFMPEG_BIN, maxWidth: 480, quality: 80 });
+    }).finally(() => { _coverThumbInFlight.delete(outFile); });
+    _coverThumbInFlight.set(outFile, task);
+  }
+  try { return await task; } catch { return null; }
+}
 async function serveCover(req,res,root,rel) {
   const managed=managedCoverFile(rel);
-  if(managed)return serveFile(req,res,MANAGED_COVER_DIR,`/${managed.name}`,'public, max-age=3600');
+  if(managed)return serveFile(req,res,MANAGED_COVER_DIR,`/${managed.name}`,'public, max-age=86400');
   const file=safeJoin(root,`/${rel}`);
   if(!file) return text(res,403,'禁止访问');
   const stat=await fsp.stat(file).catch(()=>null);
   if(!stat?.isFile()) return text(res,404,'封面不存在');
-  if(!/\.(rpgmvp|png_)$/i.test(file)) return serveFile(req,res,root,`/${rel}`,'public, max-age=3600');
+  const wantThumb = req.method === 'GET' && acceptsWebp(req) && !String(req.url || '').includes('raw=1') && stat.size > 40 * 1024;
+  const etag = weakEtag(stat.size, stat.mtimeMs) + (wantThumb ? '-w' : '');
+  if (etagMatches(req, etag)) {
+    res.writeHead(304, { 'ETag': etag, 'Cache-Control': 'public, max-age=86400', 'Vary': 'Accept' });
+    return res.end();
+  }
+  if(!/\.(rpgmvp|png_)$/i.test(file)){
+    if (wantThumb) {
+      const wp = await coverThumbWebp(file, stat, null);
+      if (wp && wp.length && wp.length < stat.size) {
+        res.writeHead(200, {'Content-Type':'image/webp','Content-Length':wp.length,'Cache-Control':'public, max-age=86400','ETag':etag,'Vary':'Accept'});
+        return res.end(wp);
+      }
+    }
+    return serveFile(req,res,root,`/${rel}`,'public, max-age=86400',null,{},false,stat);
+  }
   const encrypted=await fsp.readFile(file),image=decryptRpgImage(encrypted,await encryptionKeys(root));
   if(!image) return text(res,422,'无法解密图片或图片格式无效');
-  res.writeHead(200,{'Content-Type':image.type,'Content-Length':image.output.length,'Cache-Control':'no-store'});
+  if (wantThumb) {
+    const wp = await coverThumbWebp(file, stat, image.output);
+    if (wp && wp.length && wp.length < image.output.length) {
+      res.writeHead(200, {'Content-Type':'image/webp','Content-Length':wp.length,'Cache-Control':'public, max-age=86400','ETag':etag,'Vary':'Accept'});
+      return res.end(wp);
+    }
+  }
+  res.writeHead(200,{'Content-Type':image.type,'Content-Length':image.output.length,'Cache-Control':'public, max-age=86400','ETag':etag,'Vary':'Accept'});
   if(req.method==='HEAD') return res.end();
   res.end(image.output);
 }
@@ -757,7 +932,7 @@ async function startBatchImport(body) {
     try{
       const project=await detectGameProject(sourcePath),webRoot=project.webRoot,title=cleanName(await readTitle(webRoot))||cleanName(entry.name),existing=games.find(game=>(game.type||'game')==='game'&&game.title.toLocaleLowerCase('zh-CN')===title.toLocaleLowerCase('zh-CN'));
       if(existing&&!replaceGameIds.has(existing.id)){duplicates.push({existingGameId:existing.id,title,existingSourcePath:existing.sourcePath,sourcePath});continue}
-      if(existing){const now=new Date().toISOString(),replacement={...existing,title,sourcePath,webRoot:path.relative(sourcePath,webRoot)||'.',cover:project.kind==='web'?await findCover(webRoot):null,storageMode:'direct',updatedAt:now};if(project.kind==='krkr'){replacement.engine=project.engine;replacement.runtime=project.runtime;replacement.xp3Files=project.xp3Files;replacement.launcher=null;replacement.translation=null;delete replacement.translationSelection}else{delete replacement.runtime;delete replacement.xp3Files;replacement.launcher=await selectedLauncher(sourcePath,existing.launcher?.file,{required:true});await prepareLauncherOverlay(replacement,sourcePath,replacement.launcher);delete replacement.translationSelection;await attachTranslation(replacement)}Object.assign(existing,replacement);clearKrkrArchive(existing.id);await saveGames();replaced.push({id:existing.id,title,sourcePath});continue}
+      if(existing){const now=new Date().toISOString(),replacement={...existing,title,sourcePath,webRoot:path.relative(sourcePath,webRoot)||'.',cover:project.kind==='web'?await findCover(webRoot):null,storageMode:'direct',updatedAt:now};if(project.kind==='krkr'){replacement.engine=project.engine;replacement.runtime=project.runtime;replacement.xp3Files=project.xp3Files;replacement.launcher=null;replacement.translation=null;delete replacement.translationSelection}else{delete replacement.runtime;delete replacement.xp3Files;replacement.launcher=await selectedLauncher(sourcePath,existing.launcher?.file,{required:true});await prepareLauncherOverlay(replacement,sourcePath,replacement.launcher);delete replacement.translationSelection;await attachTranslation(replacement)}Object.assign(existing,replacement);invalidateGameCaches(existing.id);clearKrkrArchive(existing.id);await saveGames();replaced.push({id:existing.id,title,sourcePath});continue}
       const job=await startImport({sourcePath});imported.push({id:job.gameId,title:job.title,sourcePath});
     }
     catch(error){skipped.push({name:entry.name,sourcePath,reason:error.status===422&&/未找到 index\.html/.test(error.message)?'不是可导入的 RPG Maker 网页游戏':error.message||'导入失败'})}
@@ -774,6 +949,7 @@ async function startSync(id) {
   else if(type==='game'){delete game.runtime;delete game.xp3Files;if(game.launcher){const launcher=await selectedLauncher(sourceDir,game.launcher.file);if(launcher.fingerprint!==game.launcher.fingerprint||!await overlayRootFor(game))await prepareLauncherOverlay(game,sourceDir,launcher);game.launcher=launcher}game.cover=await findCover(gameRoot);await attachTranslation(game)}
   game.storageMode='direct';
   game.updatedAt=new Date().toISOString();
+  invalidateGameCaches(game.id, gameRoot);
   await saveGames();
   const jobId=crypto.randomUUID(), now=new Date().toISOString();
   const job={id:jobId,type:'refresh',gameId:id,title:game.title,state:'done',sourcePath:game.sourcePath,createdAt:now,finishedAt:now};
@@ -812,9 +988,23 @@ async function updateGame(id,body,user) {
     const source=await resolveSource(game.sourcePath),launcher=await selectedLauncher(source,body.launcher);
     await prepareLauncherOverlay(game,source,launcher);game.launcher=launcher;gameChanged=true;
   }
-  if(gameChanged){game.updatedAt=new Date().toISOString();await saveGames()}return gameView(game,user);
+  if(gameChanged){game.updatedAt=new Date().toISOString();invalidateGameCaches(game.id);await saveGames()}return gameView(game,user);
+}
+const _gameRootCache = new Map();
+function invalidateGameCaches(gameId, root = null) {
+  _gameRootCache.delete(gameId);
+  _overlayRootCache.delete(gameId);
+  _translationMapCache.delete(gameId);
+  fingerprintCache.delete(gameId);
+  rgssManifestCache.delete(gameId);
+  if (root) {
+    _saveMetaCache.delete(root);
+    _encryptionKeysCache.delete(root);
+  }
 }
 async function gameRootFor(game) {
+  const now = Date.now(), cached = _gameRootCache.get(game.id);
+  if (cached && cached.exp > now && cached.sourcePath === game.sourcePath && cached.webRoot === (game.webRoot || '.')) return cached.root;
   const type=game.type||'game',sourceDir=await resolveLibrarySource(game.sourcePath,type);
   let gameRoot=path.resolve(sourceDir,game.webRoot||'.');
   if(type==='recollection'&&(game.webRoot||'.')==='.'){
@@ -822,12 +1012,13 @@ async function gameRootFor(game) {
     if((await fsp.stat(index).catch(()=>null))?.isFile())gameRoot=dist;
   }
   if(!isWithin(gameRoot,sourceDir))throw Object.assign(new Error('项目路径无效'),{status:403});
+  _gameRootCache.set(game.id, { root: gameRoot, sourcePath: game.sourcePath, webRoot: game.webRoot || '.', exp: now + TTL_MS });
   return gameRoot;
 }
 async function removeGame(id) {
   const index=games.findIndex(g=>g.id===id);
   if(index<0) throw Object.assign(new Error('游戏不存在'),{status:404});
-  const [game]=games.splice(index,1);clearKrkrArchive(id);delete ratings.games[id];delete comments.games[id];for(const [key,list] of Object.entries(favorites.users)){favorites.users[key]=list.filter(x=>x!==id);if(!favorites.users[key].length)delete favorites.users[key]}await saveGames();await saveRatings();await saveComments();await saveFavorites();
+  const [game]=games.splice(index,1);invalidateGameCaches(id);clearKrkrArchive(id);delete ratings.games[id];delete comments.games[id];for(const [key,list] of Object.entries(favorites.users)){favorites.users[key]=list.filter(x=>x!==id);if(!favorites.users[key].length)delete favorites.users[key]}await saveGames();await saveRatings();await saveComments();await saveFavorites();
   await Promise.all([fsp.rm(path.join(LEGACY_LIBRARY_DIR,id),{recursive:true,force:true}),fsp.rm(path.join(LAUNCHER_OVERLAY_DIR,id),{recursive:true,force:true}),removeUserGameSaves(id)]);
   return game;
 }
@@ -836,9 +1027,21 @@ function safeJoin(root, decodedPath) {
   return isWithin(target,root)?target:null;
 }
 function serveCompatBuffer(req,res,output,contentType,cacheKey,loadSession) {
-  const headers={'Content-Type':contentType,'Cache-Control':'no-store','Accept-Ranges':'bytes'},range=req.headers.range;let start=0,end=output.length-1,status=200;
+  const range=req.headers.range;
+  const etag=contentEtag(output);
+  if(!range&&etagMatches(req,etag)){
+    res.writeHead(304,{'ETag':etag,'Cache-Control':'no-cache','Vary':'Accept-Encoding'});
+    return res.end();
+  }
+  const headers={'Content-Type':contentType,'Cache-Control':'no-cache','ETag':etag,'Accept-Ranges':'bytes','Vary':'Accept-Encoding'};
+  let start=0,end=output.length-1,status=200;
   if(range){const match=/bytes=(\d*)-(\d*)/.exec(range);if(!match)return res.writeHead(416,{'Content-Range':`bytes */${output.length}`}).end();start=match[1]?Number(match[1]):0;end=match[2]?Math.min(Number(match[2]),end):end;if(start>end||start>=output.length)return res.writeHead(416,{'Content-Range':`bytes */${output.length}`}).end();status=206;headers['Content-Range']=`bytes ${start}-${end}/${output.length}`}
-  const body=output.subarray(start,end+1),tracker=trackLoadStream(req,res,loadSession,cacheKey,output.length,start);headers['Content-Length']=body.length;res.writeHead(status,headers);tracker.chunk(body.length);res.end(body);
+  let body=output.subarray(start,end+1);
+  if(!range&&req.method!=='HEAD'&&body.length>=1024&&COMPRESSIBLE_CT.test(contentType)&&acceptsGzip(req)){
+    const gz=zlib.gzipSync(body,{level:5});
+    if(gz.length<body.length){headers['Content-Encoding']='gzip';body=gz}
+  }
+  const tracker=trackLoadStream(req,res,loadSession,cacheKey,output.length,start);headers['Content-Length']=body.length;res.writeHead(status,headers);if(req.method==='HEAD')return res.end();tracker.chunk(output.length);res.end(body);
 }
 function nwGuiTailGuardCompat(source){
   // mist: 汉化/整合组在 main.js 末尾追加 NW.js 工具条（IIFE 内 require('nw.gui')，例：贪狼游戏合集）。
@@ -1072,7 +1275,7 @@ async function serveDevExtractorCompat(req,res,gameRoot,loadSession) {
   const isExtractor=/require\s*\(\s*["']fs["']\s*\)/.test(source)&&/require\s*\(\s*["']path["']\s*\)/.test(source)&&/data_output/.test(source)&&/writeFileSync/.test(source),output=Buffer.from(isExtractor?'/* disabled: test-play data extractor */\n':source),tracker=trackLoadStream(req,res,loadSession,'/js/plugins/DRS_AllDataExtractor.js',output.length);res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});tracker.chunk(output.length);res.end(output);
 }
 const pirateStripCache=new Map();
-function fileExistsGuardFix(gameId){return `\n;(() => {\n  if(globalThis.__mistFileExistsGuard)return;globalThis.__mistFileExistsGuard=true;\n  const base=${JSON.stringify(path.posix.join('/games',gameId||''))};\n  globalThis.__mistExists=(p)=>{try{let s=String(p).replaceAll(String.fromCharCode(92),'/');while(s.startsWith('./'))s=s.slice(2);if(s.startsWith('www/'))s=s.slice(4);while(s.startsWith('/'))s=s.slice(1);if(!s)return false;const xhr=new XMLHttpRequest();xhr.open('HEAD',base+'/'+s.split('/').map(encodeURIComponent).join('/')+'?mistprobe=1',false);xhr.send(null);return xhr.status>=200&&xhr.status<400}catch(e){return false}};\n  const patch=()=>{try{if(typeof Game_Interpreter==='undefined')return;const proto=Game_Interpreter.prototype;if(!proto.command111||proto.command111.__mistExistsGuard)return;const orig=proto.command111;const wrapped=function(){const p=this._params;if(p&&String(p[0])==='12'&&typeof p[1]==='string'&&p[1].indexOf('existsSync(')>=0&&p[1].indexOf('require(')>=0){let code=p[1];code=code.split("require('fs').existsSync(").join('__mistExists(');code=code.split('require("fs").existsSync(').join('__mistExists(');let result=false;try{result=!!eval(code)}catch(e){console.warn('[雾灯] 存在性校验求值失败',e)}this._branch[this._indent]=result;if(result===false)this.skipBranch();return true}return orig.apply(this,arguments)};wrapped.__mistExistsGuard=true;proto.command111=wrapped}catch(e){}};\n  patch();setInterval(patch,1500);\n})();\n`}
+function fileExistsGuardFix(gameId){return `\n;(() => {\n  if(globalThis.__mistFileExistsGuard)return;globalThis.__mistFileExistsGuard=true;\n  const base=${JSON.stringify(path.posix.join('/games',gameId||''))};\n  globalThis.__mistExists=(p)=>{try{let s=String(p).replaceAll(String.fromCharCode(92),'/');while(s.startsWith('./'))s=s.slice(2);if(s.startsWith('www/'))s=s.slice(4);while(s.startsWith('/'))s=s.slice(1);if(!s)return false;const xhr=new XMLHttpRequest();xhr.open('HEAD',base+'/'+s.split('/').map(encodeURIComponent).join('/')+'?mistprobe=1',false);xhr.send(null);return xhr.status>=200&&xhr.status<400}catch(e){return false}};\n  const patch=()=>{try{if(typeof Game_Interpreter==='undefined')return false;const proto=Game_Interpreter.prototype;if(!proto.command111)return false;if(proto.command111.__mistExistsGuard)return true;const orig=proto.command111;const wrapped=function(){const p=this._params;if(p&&String(p[0])==='12'&&typeof p[1]==='string'&&p[1].indexOf('existsSync(')>=0&&p[1].indexOf('require(')>=0){let code=p[1];code=code.split("require('fs').existsSync(").join('__mistExists(');code=code.split('require("fs").existsSync(').join('__mistExists(');let result=false;try{result=!!eval(code)}catch(e){console.warn('[雾灯] 存在性校验求值失败',e)}this._branch[this._indent]=result;if(result===false)this.skipBranch();return true}return orig.apply(this,arguments)};wrapped.__mistExistsGuard=true;proto.command111=wrapped;return true}catch(e){return false}};\n  if(!patch()){const t=setInterval(()=>{if(patch())clearInterval(t)},1500)}\n})();\n`}
 async function servePluginMarkerStripCompat(req,res,gameRoot,sub,loadSession){
   const file=safeJoin(gameRoot,sub);if(!file)return null;
   const stat=await fsp.stat(file).catch(()=>null);if(!stat?.isFile()||stat.size>4*1024*1024)return null;
@@ -1158,7 +1361,7 @@ async function serveEncLv2dCompat(req,res,gameRoot,loadSession) {
   if(source===null)return text(res,404,'文件不存在');
   const signature=/require\s*\(\s*['"]fs['"]\s*\)/.test(source)&&/setMotionSeData/.test(source)&&/SceneManager/.test(source)&&/live2dModel/.test(source)&&/process\s*\[?['"]?mainModule/.test(source)||/require\s*\(\s*['"]fs['"]\s*\)/.test(source)&&/setMotionSeData/.test(source)&&/game_end_icon3/.test(source);
   if(!signature)return serveCompatBuffer(req,res,Buffer.from(source),'text/javascript; charset=utf-8',relative,loadSession);
-  const scriptUrl=(req.headers.host?`http://${req.headers.host}`:'')+req.url.replace(/\?.*$/,''),output=Buffer.from(encLv2dBrowserShim(scriptUrl)+source);
+  const reqHost=reqHostOf(req),scriptUrl=(reqHost?`${req.socket?.encrypted?'https':'http'}://${reqHost}`:'')+req.url.replace(/\?.*$/,''),output=Buffer.from(encLv2dBrowserShim(scriptUrl)+source);
   return serveCompatBuffer(req,res,output,'text/javascript; charset=utf-8',relative,loadSession)
 }
 // mist: 爱衣与恶魔与欲望诅咒（Steam 版）把 CycloneSteam.isSubscribedApp(3396400) 当 DRM 门卫
@@ -1183,9 +1386,9 @@ async function serveVillaAAnimationTitleCompat(req,res,gameRoot,loadSession) {
   const output=source.replace(/pluginName\s*=\s*'AnimationTitleButtonFilter1'/,"pluginName='villaA_AnimationTitleButtonFilter1'");
   return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession)
 }
-const _decryptedCache=new Map();const _decryptedCacheMax=512;
+const _decryptedCache=new Map();const _decryptedCacheMax=512;const _decryptedCacheMaxBytes=256*1024*1024;let _decryptedCacheBytes=0;
 function decryptedCacheGet(key){const v=_decryptedCache.get(key);if(v!==undefined){_decryptedCache.delete(key);_decryptedCache.set(key,v);return v}return undefined}
-function decryptedCacheSet(key,value){if(_decryptedCache.size>=_decryptedCacheMax){const oldest=_decryptedCache.keys().next().value;if(oldest!==undefined)_decryptedCache.delete(oldest)}_decryptedCache.set(key,value)}
+function decryptedCacheSet(key,value){const sz=value?.data?.length||0;if(sz>_decryptedCacheMaxBytes/2)return;const prev=_decryptedCache.get(key);if(prev){_decryptedCacheBytes-=prev?.data?.length||0;_decryptedCache.delete(key)}while(_decryptedCache.size>=_decryptedCacheMax||(_decryptedCacheBytes+sz>_decryptedCacheMaxBytes&&_decryptedCache.size>0)){const oldest=_decryptedCache.keys().next().value;if(oldest===undefined)break;const ov=_decryptedCache.get(oldest);_decryptedCacheBytes-=ov?.data?.length||0;_decryptedCache.delete(oldest)}_decryptedCache.set(key,value);_decryptedCacheBytes+=sz}
 const _transparentPng=Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63606060f80f0001040100f5b6e5f70000000049454e44ae426082','hex');
 async function serveEliPictureCompat(req,res,gameRoot,sub,loadSession) {
   // mist: エリィは村の共有妻 (11a147e1) 存档界面插件 NUUN_SaveScreen_3 配置 BackGroundImg="pictures"，
@@ -1235,7 +1438,8 @@ async function serveMissingImageFallback(req,res,gameRoot,sub){
 // 对 /img/ 下的超限图片：解密 → 等比降采样至 ≤MAX_TEXTURE_SIZE → 原格式重封装（RMMV 加密
 // 或明文 PNG）返回。引擎 Decrypter.decryptArrayBuffer 解密环节完全不变，拿到的是限内尺寸。
 // 不适用/未超限 → 返回 null，走原 serveFile 原样流出（不影响其它游戏与路径）。
-const _downscaleCache=new Map();const _downscaleCacheMax=24;
+const _downscaleCache=new Map();const _downscaleCacheMax=48;const _downscaleInFlight=new Map();
+const _imageDimCache=new Map();const _imageDimCacheMax=8192;
 function downscaleCacheGet(key){const v=_downscaleCache.get(key);if(v!==undefined){_downscaleCache.delete(key);_downscaleCache.set(key,v);return v}return undefined}
 function downscaleCacheSet(key,value){if(_downscaleCache.size>=_downscaleCacheMax){const oldest=_downscaleCache.keys().next().value;if(oldest!==undefined)_downscaleCache.delete(oldest)}_downscaleCache.set(key,value)}
 // 读取图片尺寸（前 48 字节；支持明文 PNG、RMMV/MZ 加密 .rpgmvp/.png_ 的 16 字节签名偏移）
@@ -1250,6 +1454,15 @@ async function readImageDims(file){
     if(bytesRead>=48&&b[16]===0x89)return {width:b.readUInt32BE(32),height:b.readUInt32BE(36)};
     return null;
   }finally{await fh.close()}
+}
+async function readImageDimsCached(file,stat){
+  const key=`${file}|${stat.size}|${stat.mtimeMs}`;
+  const hit=_imageDimCache.get(key);
+  if(hit!==undefined){_imageDimCache.delete(key);_imageDimCache.set(key,hit);return hit}
+  const dim=await readImageDims(file);
+  if(_imageDimCache.size>=_imageDimCacheMax){const oldest=_imageDimCache.keys().next().value;if(oldest!==undefined)_imageDimCache.delete(oldest)}
+  _imageDimCache.set(key,dim);
+  return dim;
 }
 // ── spine .atlas 配套缩放（mist）────────────────────────────────────────────
 // 客户端纹理上限不足时，serveImageTextureCompat 会把图集中的大 PNG 降采样；本函数对
@@ -1288,42 +1501,74 @@ async function serveAtlasCompat(req,res,gameRoot,sub){
   if(req.method==='HEAD')return res.end();
   return res.end(body);
 }
+// 返回值约定：true = 已完成降采样响应；null = 文件不存在或非目标扩展名；stat 对象 = 原图未超限，可直接复用给 serveFile 跳过重复 stat。
 async function serveImageTextureCompat(req,res,gameRoot,sub){
   if(!/^\/img\/.+\.(?:rpgmvp|png_|png)$/i.test(sub))return null;
+  if(req.method!=='GET'&&req.method!=='HEAD')return null;
   const file=path.join(gameRoot,...sub.slice(1).split('/'));
   const stat=await fsp.stat(file).catch(()=>null);
   if(!stat?.isFile())return null;
-  const encrypted=/\.(?:rpgmvp|png_)$/i.test(sub);
-  const raw=await fsp.readFile(file);
-  let png;
-  if(encrypted){
-    const image=decryptRpgImage(raw,await encryptionKeys(gameRoot));
-    if(!image)return null; // 非 RMMV 加密（明文/其它格式）→ 交给原路径
-    png=image.output;
-  }else{
-    png=raw; // 明文 PNG（非加密游戏的大图同样可能超限）
-  }
-  const dim=pngDimensions(png);
   const maxSize=textureMaxForRequest(req);
-  if(!dim||(dim.width<=maxSize&&dim.height<=maxSize))return null;
-  if(req.method!=='GET'&&req.method!=='HEAD')return null;
-  const cacheKey=gameRoot+'|'+sub+'|'+maxSize;
+  // mist: 快速路径 —— 仅读文件头 48 字节（并按 mtime+size 缓存），99%+ 未超限图片零全量读盘、零解密，
+  // 且把 stat 透传给 serveFile，彻底消除原先的“跨 SMB 双倍整文件读取 + 3 次 stat”。
+  const dim=await readImageDimsCached(file,stat);
+  if(!dim||(dim.width<=maxSize&&dim.height<=maxSize))return stat;
+  const encrypted=/\.(?:rpgmvp|png_)$/i.test(sub);
+  const mime=encrypted?'application/octet-stream':'image/png';
+  const cacheKey=`${file}|${stat.size}|${stat.mtimeMs}|${maxSize}`;
+  const etag=weakEtag(stat.size,stat.mtimeMs)+`-ds${maxSize}`;
+  if(etagMatches(req,etag)){
+    res.writeHead(304,{'ETag':etag,'Cache-Control':'public, max-age=86400'});
+    res.end();
+    return true;
+  }
   let payload=downscaleCacheGet(cacheKey);
   if(!payload){
-    const resized=downscalePng(png,maxSize);
-    if(!resized)return null;
-    if(encrypted){
-      const keys=await encryptionKeys(gameRoot),key=keys&&keys[0];
-      if(!key||key.length!==16)return null; // 无密钥无法重加密 → 原样流出（保持现状）
-      payload={mime:'application/octet-stream',data:encryptRpgPng(resized,key)};
+    const diskHash=crypto.createHash('sha1').update(cacheKey).digest('hex').slice(0,28);
+    const diskFile=path.join(DOWNSCALE_CACHE_DIR,`${diskHash}.bin`);
+    const diskHit=await fsp.readFile(diskFile).catch(()=>null);
+    if(diskHit&&diskHit.length){
+      payload={mime,data:diskHit};
+      downscaleCacheSet(cacheKey,payload);
     }else{
-      payload={mime:'image/png',data:resized};
+      let task=_downscaleInFlight.get(cacheKey);
+      if(!task){
+        task=(async()=>{
+          const raw=await fsp.readFile(file);
+          let png;
+          if(encrypted){
+            const image=decryptRpgImage(raw,await encryptionKeys(gameRoot));
+            if(!image)return null;
+            png=image.output;
+          }else{
+            png=raw;
+          }
+          const resized=await downscalePngAsync(png,maxSize).catch(()=>downscalePng(png,maxSize));
+          if(!resized)return null;
+          let outData;
+          if(encrypted){
+            const keys=await encryptionKeys(gameRoot),key=keys&&keys[0];
+            if(!key||key.length!==16)return null;
+            outData=encryptRpgPng(resized,key);
+          }else{
+            outData=resized;
+          }
+          const tmp=`${diskFile}.${crypto.randomUUID()}.tmp`;
+          await fsp.writeFile(tmp,outData).then(()=>fsp.rename(tmp,diskFile)).catch(()=>fsp.rm(tmp,{force:true}).catch(()=>{}));
+          const built={mime,data:outData};
+          downscaleCacheSet(cacheKey,built);
+          return built;
+        })().finally(()=>{_downscaleInFlight.delete(cacheKey)});
+        _downscaleInFlight.set(cacheKey,task);
+      }
+      payload=await task;
+      if(!payload)return stat;
     }
-    downscaleCacheSet(cacheKey,payload);
   }
-  res.writeHead(200,{'Content-Type':payload.mime,'Content-Length':payload.data.length,'Cache-Control':'public, max-age=300'});
-  if(req.method==='HEAD')return res.end();
-  return res.end(payload.data);
+  res.writeHead(200,{'Content-Type':payload.mime,'Content-Length':payload.data.length,'Cache-Control':'public, max-age=86400','ETag':etag});
+  if(req.method==='HEAD'){res.end();return true}
+  res.end(payload.data);
+  return true;
 }
 async function serveItankiDKToolsCompat(req,res,gameRoot,relative,loadSession) {
   // mist: {異端秘律} (0094b0e0)：DKTools 在 SceneManager.initialize（main.js load 回调）立即执行
@@ -1667,7 +1912,7 @@ function reportedGameCompat(gameId,flags) {
   return `\n;(() => {\n  const id=${JSON.stringify(gameId)},isCoarse=()=>!!globalThis.matchMedia?.('(pointer: coarse)')?.matches;\n  const install=()=>{\n    if(${menuReadyBypass}&&typeof Scene_Menu!=='undefined'){Scene_Menu.prototype.isReady=function(){const ready=EffectManager.isReady()&&FontManager.isReady();if(ready&&!this.__mistReadyLogged){this.__mistReadyLogged=true;console.info('[雾灯兼容] 菜单不等待全局图片缓存')}return ready}}\n    if(${mobileEncryptedAudio}&&typeof AudioManager!=='undefined'){const originalExt=AudioManager.audioFileExt;AudioManager.audioFileExt=function(){if(isCoarse()&&globalThis.WebAudio?.canPlayOgg?.())return '.ogg';return originalExt.apply(this,arguments)};const resume=()=>{try{const context=globalThis.WebAudio?._context;if(context?.state==='suspended')context.resume()}catch{}};const previous=globalThis.__mistUnlockMedia;globalThis.__mistUnlockMedia=()=>{resume();return previous?.()};addEventListener('pointerdown',resume,{passive:true});addEventListener('touchend',resume,{passive:true})}\n    if(${splashFallback}&&typeof Scene_Splash!=='undefined'){const originalUpdate=Scene_Splash.prototype.update;Scene_Splash.prototype.update=function(){originalUpdate.apply(this,arguments);if(!this._started)return;this.__mistFrames=(this.__mistFrames||0)+1;if(this.__mistFrames>300&&globalThis.SceneManager?._scene===this&&!SceneManager._nextScene){console.warn('[雾灯兼容] 启动画面超时，继续进入标题');this.gotoTitle()}}}\n    if(${chineseWrap}&&typeof Window_Base!=='undefined'){Window_Base.prototype.checkWordWrap=function(textState){if(!textState||!this._wordWrap)return false;const ch=textState.text[textState.index];if(!ch||ch==='\\n')return false;return this.textWidth(ch)+textState.x>this.contents.width}}\n  };\n  if(document.readyState==='loading')addEventListener('load',install,{once:true});else install();\n})();\n`;
 }
 function weakNetworkCompat(gameId,flags) {
-  return `\n;(() => {\n  if(window.__mistWeakNetworkRetry)return;window.__mistWeakNetworkRetry=true;${reportedGameCompat(gameId,flags)}\n  const encodeBarePercent=url=>typeof url==='string'?url.replace(/%(?![0-9a-f]{2})/gi,'%25'):url;\n  if(typeof Bitmap!=='undefined'&&Bitmap.prototype._requestImage&&!Bitmap.prototype._requestImage.__mistPercent){const original=Bitmap.prototype._requestImage;const wrapped=function(url){return original.call(this,encodeBarePercent(url))};wrapped.__mistPercent=true;Bitmap.prototype._requestImage=wrapped}\n  if(typeof Decrypter!=='undefined'&&Decrypter.decryptImg&&!Decrypter.decryptImg.__mistPercent){const original=Decrypter.decryptImg;const wrapped=function(url,...args){return original.call(this,encodeBarePercent(url),...args)};wrapped.__mistPercent=true;Decrypter.decryptImg=wrapped}\n  const delays=[1000,2000,3000,5000,8000,12000,15000,20000,30000,45000,60000,60000];\n  if(typeof ResourceHandler!=='undefined')ResourceHandler._defaultRetryInterval=delays;\n  if(typeof Bitmap!=='undefined'&&!Bitmap.prototype.__mistWeakNetworkRetry&&Bitmap.prototype._onError&&Bitmap.prototype.retry){const failed=Bitmap.prototype._onError;Bitmap.prototype._onError=function(){if(this.__mistPermanentFailure)return failed.apply(this,arguments);this.__mistRetryCount=(this.__mistRetryCount||0)+1;if(this.__mistRetryCount<=delays.length){this._loadingState='retrying';setTimeout(()=>this.retry(),delays[this.__mistRetryCount-1]);window.parent?.postMessage({type:'mist-resource-retry',kind:'image',attempt:this.__mistRetryCount},'*')}else failed.apply(this,arguments)};const loaded=Bitmap.prototype._onLoad;if(loaded)Bitmap.prototype._onLoad=function(){this.__mistRetryCount=0;return loaded.apply(this,arguments)};Bitmap.prototype.__mistWeakNetworkRetry=true}\n  if(typeof WebAudio!=='undefined'&&!WebAudio.prototype.__mistWeakNetworkRetry&&WebAudio.prototype._onError&&WebAudio.prototype.retry){const failed=WebAudio.prototype._onError;WebAudio.prototype._onError=function(){this.__mistRetryCount=(this.__mistRetryCount||0)+1;if(this.__mistRetryCount<=delays.length){setTimeout(()=>this.retry(),delays[this.__mistRetryCount-1]);window.parent?.postMessage({type:'mist-resource-retry',kind:'audio',attempt:this.__mistRetryCount},'*')}else failed.apply(this,arguments)};WebAudio.prototype.__mistWeakNetworkRetry=true}\n  let sent=false;const ready=()=>{if(sent||typeof SceneManager==='undefined')return;const scene=SceneManager._scene,name=scene?.constructor?.name,isStandard=(typeof Scene_Title!=='undefined'&&scene instanceof Scene_Title)||(typeof Scene_Map!=='undefined'&&scene instanceof Scene_Map)||(typeof Scene_Battle!=='undefined'&&scene instanceof Scene_Battle);const transitional=/^(Scene_Boot|Scene_Loading|Scene_Splash|Scene_SplashScreen|Scene_Error|Scene_Gameover|Scene_Test)$/;if(scene&&typeof scene.isReady==='function'&&scene.isReady()&&(isStandard||(!transitional.test(name)&&name!=='undefined'&&name!=='null'&&!name.includes('Splash')&&!name.includes('Loading')))){sent=true;window.parent?.postMessage({type:'mist-game-ready',scene:name},'*');const token=new URLSearchParams(location.search).get('load');if(token)fetch('/api/load-sessions/'+token,{method:'POST'}).catch(()=>{})}};setInterval(ready,500);\n})();\n`;
+  return `\n;(() => {\n  if(window.__mistWeakNetworkRetry)return;window.__mistWeakNetworkRetry=true;${reportedGameCompat(gameId,flags)}\n  const encodeBarePercent=url=>typeof url==='string'?url.replace(/%(?![0-9a-f]{2})/gi,'%25'):url;\n  if(typeof Bitmap!=='undefined'&&Bitmap.prototype._requestImage&&!Bitmap.prototype._requestImage.__mistPercent){const original=Bitmap.prototype._requestImage;const wrapped=function(url){return original.call(this,encodeBarePercent(url))};wrapped.__mistPercent=true;Bitmap.prototype._requestImage=wrapped}\n  if(typeof Decrypter!=='undefined'&&Decrypter.decryptImg&&!Decrypter.decryptImg.__mistPercent){const original=Decrypter.decryptImg;const wrapped=function(url,...args){return original.call(this,encodeBarePercent(url),...args)};wrapped.__mistPercent=true;Decrypter.decryptImg=wrapped}\n  const delays=[1000,2000,3000,5000,8000,12000,15000,20000,30000,45000,60000,60000];\n  if(typeof ResourceHandler!=='undefined')ResourceHandler._defaultRetryInterval=delays;\n  if(typeof Bitmap!=='undefined'&&!Bitmap.prototype.__mistWeakNetworkRetry&&Bitmap.prototype._onError&&Bitmap.prototype.retry){const failed=Bitmap.prototype._onError;Bitmap.prototype._onError=function(){if(this.__mistPermanentFailure)return failed.apply(this,arguments);this.__mistRetryCount=(this.__mistRetryCount||0)+1;if(this.__mistRetryCount<=delays.length){this._loadingState='retrying';setTimeout(()=>this.retry(),delays[this.__mistRetryCount-1]);window.parent?.postMessage({type:'mist-resource-retry',kind:'image',attempt:this.__mistRetryCount},'*')}else failed.apply(this,arguments)};const loaded=Bitmap.prototype._onLoad;if(loaded)Bitmap.prototype._onLoad=function(){this.__mistRetryCount=0;return loaded.apply(this,arguments)};Bitmap.prototype.__mistWeakNetworkRetry=true}\n  if(typeof WebAudio!=='undefined'&&!WebAudio.prototype.__mistWeakNetworkRetry&&WebAudio.prototype._onError&&WebAudio.prototype.retry){const failed=WebAudio.prototype._onError;WebAudio.prototype._onError=function(){this.__mistRetryCount=(this.__mistRetryCount||0)+1;if(this.__mistRetryCount<=delays.length){setTimeout(()=>this.retry(),delays[this.__mistRetryCount-1]);window.parent?.postMessage({type:'mist-resource-retry',kind:'audio',attempt:this.__mistRetryCount},'*')}else failed.apply(this,arguments)};WebAudio.prototype.__mistWeakNetworkRetry=true}\n  let sent=false;let readyTimer=null;const ready=()=>{if(sent||typeof SceneManager==='undefined')return;const scene=SceneManager._scene,name=scene?.constructor?.name,isStandard=(typeof Scene_Title!=='undefined'&&scene instanceof Scene_Title)||(typeof Scene_Map!=='undefined'&&scene instanceof Scene_Map)||(typeof Scene_Battle!=='undefined'&&scene instanceof Scene_Battle);const transitional=/^(Scene_Boot|Scene_Loading|Scene_Splash|Scene_SplashScreen|Scene_Error|Scene_Gameover|Scene_Test)$/;if(scene&&typeof scene.isReady==='function'&&scene.isReady()&&(isStandard||(!transitional.test(name)&&name!=='undefined'&&name!=='null'&&!name.includes('Splash')&&!name.includes('Loading')))){sent=true;window.__mistGameReadySent=true;if(readyTimer)clearInterval(readyTimer);window.parent?.postMessage({type:'mist-game-ready',scene:name},'*');const token=new URLSearchParams(location.search).get('load');if(token)fetch('/api/load-sessions/'+token,{method:'POST'}).catch(()=>{})}};readyTimer=setInterval(ready,500);\n})();\n`;
 }
 function legacyStringPolyfillCompat() {
   // mist: 终末的死斗场 (cdd9510d) JsScript75Set(粒子) hook 了 DataManager.loadDataFile：
@@ -1793,7 +2038,8 @@ async function serveCoreWithCompat(req,res,gameRoot,fileName,loadSession,gameId)
     compatMatches(game,'fossil'),compatMatches(game,'hiroka'),compatMatches(game,'eli'),compatMatches(game,'itanki'),compatMatches(game,'nwjsShim')]);
   let coreText=source.toString('utf8'),wlDirect=null;
   if(isMobileUserAgent(req.headers['user-agent']||'')){wlDirect=windowLayerDirectCompat(coreText);if(wlDirect){coreText=wlDirect;console.log('[雾灯兼容] WindowLayer 直绘已注入: '+fileName+' '+gameId)}}
-  const output=Buffer.concat([Buffer.from(encryptedImageHttpCompat(coreText)),Buffer.from(weakNetworkCompat(gameId,reportedFlags)),Buffer.from(fossilStretchCompat(fossil)),Buffer.from(hirokaEncryptedUrlCompat(hiroka)),Buffer.from(eliDecryptCompat(eli)),Buffer.from(itankiLocaleCompat(itanki)),Buffer.from(nwjsGlobalShimCompat(nwjs)),...(wlDirect?[Buffer.from(windowLayerDirectFlag())]:[]),Buffer.from(legacyStringPolyfillCompat())]),headers={'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'},tracker=trackLoadStream(req,res,loadSession,'/js/'+fileName,output.length);res.writeHead(200,headers);tracker.chunk(output.length);res.end(output);
+  const output=Buffer.concat([Buffer.from(encryptedImageHttpCompat(coreText)),Buffer.from(weakNetworkCompat(gameId,reportedFlags)),Buffer.from(fossilStretchCompat(fossil)),Buffer.from(hirokaEncryptedUrlCompat(hiroka)),Buffer.from(eliDecryptCompat(eli)),Buffer.from(itankiLocaleCompat(itanki)),Buffer.from(nwjsGlobalShimCompat(nwjs)),...(wlDirect?[Buffer.from(windowLayerDirectFlag())]:[]),Buffer.from(legacyStringPolyfillCompat())]);
+  return serveCompatBuffer(req,res,output,'text/javascript; charset=utf-8','/js/'+fileName,loadSession);
 }
 function eliDecryptCompat(apply) {
   // mist: エリィは村の共有妻 (11a147e1) 存档界面背景图 img/pictures.png_ 的兼容：
@@ -1900,30 +2146,48 @@ function hirokaEncryptedUrlCompat(apply) {
 })();
 `;
 }
-async function serveFile(req,res,root,pathname,cache='public, max-age=3600',loadSession=null,extraHeaders={},omitAcceptRanges=false) {
+async function serveFile(req,res,root,pathname,cache='public, max-age=3600',loadSession=null,extraHeaders={},omitAcceptRanges=false,knownStat=null) {
   let decoded;
   try { decoded=decodeURIComponent(pathname.replace(/%(?![\da-f]{2})/gi,'%25')); } catch { return text(res,400,'无效路径'); }
   let file=safeJoin(root,decoded); if(!file) return text(res,403,'禁止访问');
-  let stat=await fsp.stat(file).catch(()=>null);
+  let stat=knownStat||await fsp.stat(file).catch(()=>null);
   if(stat?.isDirectory()){ file=path.join(file,'index.html'); stat=await fsp.stat(file).catch(()=>null); }
   if(!stat?.isFile()) return text(res,404,'文件不存在');
   const ext=path.extname(file).toLowerCase();
-  const headers={'Content-Type':MIME[ext]||'application/octet-stream','Cache-Control':cache,...(omitAcceptRanges?{}:{'Accept-Ranges':'bytes'}),...extraHeaders};
+  const contentType=MIME[ext]||'application/octet-stream';
+  const etag=weakEtag(stat.size,stat.mtimeMs);
   const range=req.headers.range;
+  const compressible=!range&&stat.size>=1024&&COMPRESSIBLE_CT.test(contentType);
+  if(!range&&etagMatches(req,etag)){
+    res.writeHead(304,{'ETag':etag,'Cache-Control':cache,...(compressible?{'Vary':'Accept-Encoding'}:{}),...extraHeaders});
+    return res.end();
+  }
+  const headers={'Content-Type':contentType,'Cache-Control':cache,'ETag':etag,...(omitAcceptRanges?{}:{'Accept-Ranges':'bytes'}),...(compressible?{'Vary':'Accept-Encoding'}:{}),...extraHeaders};
   if(range){
     const match=/bytes=(\d*)-(\d*)/.exec(range);
     if(match){ const start=match[1]?Number(match[1]):0,end=match[2]?Math.min(Number(match[2]),stat.size-1):stat.size-1;
-      if(start<=end && start<stat.size){res.writeHead(206,{...headers,'Content-Range':`bytes ${start}-${end}/${stat.size}`,'Content-Length':end-start+1});const stream=fs.createReadStream(file,{start,end}),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size,start);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);return;}
+      if(start<=end && start<stat.size){res.writeHead(206,{...headers,'Content-Range':`bytes ${start}-${end}/${stat.size}`,'Content-Length':end-start+1});const stream=fs.createReadStream(file,{start,end,highWaterMark:SMB_STREAM_HWM}),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size,start);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);return;}
     }
     res.writeHead(416,{'Content-Range':`bytes */${stat.size}`}); return res.end();
   }
+  if(compressible&&req.method==='GET'&&acceptsGzip(req)){
+    res.writeHead(200,{...headers,'Content-Encoding':'gzip'});
+    const stream=fs.createReadStream(file,{highWaterMark:SMB_STREAM_HWM});
+    const gz=zlib.createGzip({level:6});
+    const tracker=trackLoadStream(req,res,loadSession,decoded,stat.size);
+    stream.on('data',chunk=>tracker.chunk(chunk.length));
+    stream.on('error',error=>{tracker.fail();gz.destroy();if(!res.destroyed)res.destroy(error)});
+    gz.on('error',error=>{tracker.fail();stream.destroy();if(!res.destroyed)res.destroy(error)});
+    stream.pipe(gz).pipe(res);
+    return;
+  }
   res.writeHead(200,{...headers,'Content-Length':stat.size});
   if(req.method==='HEAD') return res.end();
-  const stream=fs.createReadStream(file),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);
+  const stream=fs.createReadStream(file,{highWaterMark:SMB_STREAM_HWM}),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);
 }
 
 // mist: 单个 .ogg → .m4a(AAC) 转码由 m4a-bridge.mjs 提供（写入临时文件后原子改名）。
-// mist: 请求 .m4a 而磁盘无此文件时，若对应 .ogg 存在，则转码（全局串行队列，缓存命中直接返回）。
+// mist: 请求 .m4a 而磁盘无此文件时，若对应 .ogg 存在，则转码（有限并发池 + 同文件去重，缓存命中直接返回）。
 // 返回 true 表示已处理响应；false 表示不适用（交给 serveFile 走原 404）。
 async function serveM4aFallback(req,res,root,sub,gameId,loadSession) {
   if(!/\.m4a$/i.test(sub)) return false;
@@ -1939,29 +2203,33 @@ async function serveM4aFallback(req,res,root,sub,gameId,loadSession) {
   const cacheFile = path.join(M4A_CACHE_DIR, gameId, oggRelToCacheRel(rel));
   let stat = await fsp.stat(cacheFile).catch(()=>null);
   if(!stat?.isFile()){
-    const task = m4aTranscodeQueue.then(async()=>{
-      const again = await fsp.stat(cacheFile).catch(()=>null);
-      if(again?.isFile()) return;
-      console.log(`[m4a] 转码 ${oggRel} → ${cacheFile}`);
-      await transcodeOggToM4a(oggFile, cacheFile, FFMPEG_BIN);
-    });
-    m4aTranscodeQueue = task.catch(err=>{ console.error('[m4a] 转码失败', err.message); });
+    let task = _m4aInFlight.get(cacheFile);
+    if(!task){
+      task = runM4aTask(async()=>{
+        const again = await fsp.stat(cacheFile).catch(()=>null);
+        if(again?.isFile()) return;
+        console.log(`[m4a] 转码 ${oggRel} → ${cacheFile}`);
+        await transcodeOggToM4a(oggFile, cacheFile, FFMPEG_BIN);
+      }).finally(()=>{ _m4aInFlight.delete(cacheFile); });
+      _m4aInFlight.set(cacheFile, task);
+    }
     try{ await task; }catch(err){ console.error('[m4a] 转码失败', err.message); return false; }
     stat = await fsp.stat(cacheFile).catch(()=>null);
     if(!stat?.isFile()) return false;
   }
-  const headers={'Content-Type':'audio/mp4','Cache-Control':'public, max-age=86400','Accept-Ranges':'bytes'};
+  const headers={'Content-Type':'audio/mp4','Cache-Control':'public, max-age=86400','Accept-Ranges':'bytes','ETag':weakEtag(stat.size,stat.mtimeMs)};
   const range=req.headers.range;
+  if(!range&&etagMatches(req,headers.ETag)){res.writeHead(304,{'ETag':headers.ETag,'Cache-Control':headers['Cache-Control']});res.end();return true}
   if(range){
     const match=/bytes=(\d*)-(\d*)/.exec(range);
     if(match){ const start=match[1]?Number(match[1]):0,end=match[2]?Math.min(Number(match[2]),stat.size-1):stat.size-1;
-      if(start<=end && start<stat.size){res.writeHead(206,{...headers,'Content-Range':`bytes ${start}-${end}/${stat.size}`,'Content-Length':end-start+1});const stream=fs.createReadStream(cacheFile,{start,end}),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size,start);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);return true;}
+      if(start<=end && start<stat.size){res.writeHead(206,{...headers,'Content-Range':`bytes ${start}-${end}/${stat.size}`,'Content-Length':end-start+1});const stream=fs.createReadStream(cacheFile,{start,end,highWaterMark:SMB_STREAM_HWM}),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size,start);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);return true;}
     }
     res.writeHead(416,{'Content-Range':`bytes */${stat.size}`}); return res.end(),true;
   }
   res.writeHead(200,{...headers,'Content-Length':stat.size});
-  if(req.method==='HEAD') return true;
-  const stream=fs.createReadStream(cacheFile),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);
+  if(req.method==='HEAD'){res.end();return true}
+  const stream=fs.createReadStream(cacheFile,{highWaterMark:SMB_STREAM_HWM}),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);
   return true;
 }
 
@@ -1983,40 +2251,71 @@ async function serveEncryptedAudioM4a(req,res,root,sub,game,loadSession){
   if(!key){ const keyRoot=await resourceRootFor(game,'/data/System.json',root); if(keyRoot&&keyRoot!==root) key=await loadEncryptionKey(keyRoot); }
   if(!key){ console.error('[m4a] 加密音频缺少 encryptionKey，无法转码:',rel); return false; }
   const cacheFile=path.join(M4A_CACHE_DIR,game.id,rel.replace(/\.rpgmvm$/i,'.m4a'));
-  let stat=await fsp.stat(cacheFile).catch(()=>null);
-  if(!stat?.isFile()){
-    const task=m4aTranscodeQueue.then(async()=>{
-      const again=await fsp.stat(cacheFile).catch(()=>null);
-      if(again?.isFile()) return;
-      const encrypted=await fsp.readFile(srcFile);
-      const plain=decryptLegacyMv(encrypted,key);
-      if(!plain) throw new Error('MV 加密格式不匹配（仅支持旧式固定头格式）');
-      console.log(`[m4a] 解密并转码加密音频 ${rel}`);
-      await transcodeOggBufferToM4a(plain,cacheFile,FFMPEG_BIN);
-    });
-    m4aTranscodeQueue=task.catch(err=>{ console.error('[m4a] 加密音频转码失败',err.message); });
-    try{ await task; }catch(err){ console.error('[m4a] 加密音频转码失败',err.message); return false; }
-    stat=await fsp.stat(cacheFile).catch(()=>null);
-    if(!stat?.isFile()) return false;
+  const encCacheFile=path.join(M4A_CACHE_DIR,game.id,rel);
+  let encStat=typeof fs!=='undefined'&&typeof fsp.writeFile==='function'?await fsp.stat(encCacheFile).catch(()=>null):null;
+  if(!encStat?.isFile()){
+    let stat=await fsp.stat(cacheFile).catch(()=>null);
+    if(!stat?.isFile()){
+      const runJob=async()=>{
+        const again=await fsp.stat(cacheFile).catch(()=>null);
+        if(again?.isFile()) return;
+        const encrypted=await fsp.readFile(srcFile);
+        const plain=decryptLegacyMv(encrypted,key);
+        if(!plain) throw new Error('MV 加密格式不匹配（仅支持旧式固定头格式）');
+        console.log(`[m4a] 解密并转码加密音频 ${rel}`);
+        await transcodeOggBufferToM4a(plain,cacheFile,FFMPEG_BIN);
+      };
+      if(typeof runM4aTask==='function'&&typeof _m4aInFlight!=='undefined'){
+        let task=_m4aInFlight.get(cacheFile);
+        if(!task){
+          task=runM4aTask(runJob).finally(()=>{_m4aInFlight.delete(cacheFile)});
+          _m4aInFlight.set(cacheFile,task);
+        }
+        try{ await task; }catch(err){ console.error('[m4a] 加密音频转码失败',err.message); return false; }
+      }else{
+        const task=m4aTranscodeQueue.then(runJob);
+        m4aTranscodeQueue=task.catch(err=>{ console.error('[m4a] 加密音频转码失败',err.message); });
+        try{ await task; }catch(err){ console.error('[m4a] 加密音频转码失败',err.message); return false; }
+      }
+      stat=await fsp.stat(cacheFile).catch(()=>null);
+      if(!stat?.isFile()) return false;
+    }
+    const plainM4a=await fsp.readFile(cacheFile);
+    const body=encryptLegacyMv(plainM4a,key);
+    if(typeof fsp.writeFile==='function'&&typeof fsp.rename==='function'&&typeof crypto!=='undefined'){
+      const tmp=`${encCacheFile}.${crypto.randomUUID()}.tmp`;
+      await fsp.writeFile(tmp,body).then(()=>fsp.rename(tmp,encCacheFile)).catch(()=>fsp.rm?.(tmp,{force:true}).catch(()=>{}));
+    }
+    res.writeHead(200,{'Content-Type':'audio/mp4','Content-Length':body.length,'Cache-Control':'public, max-age=86400'});
+    if(req.method==='HEAD'){res.end();return true}
+    res.end(body);
+    return true;
   }
-  const plainM4a=await fsp.readFile(cacheFile);
-  const body=encryptLegacyMv(plainM4a,key);
-  res.writeHead(200,{'Content-Type':'audio/mp4','Content-Length':body.length,'Cache-Control':'public, max-age=86400'});
-  if(req.method==='HEAD') return true;
-  res.end(body);
+  const headers={'Content-Type':'audio/mp4','Cache-Control':'public, max-age=86400','Accept-Ranges':'bytes','ETag':weakEtag(encStat.size,encStat.mtimeMs)};
+  const range=req.headers?.range;
+  if(!range&&etagMatches(req,headers.ETag)){res.writeHead(304,{'ETag':headers.ETag,'Cache-Control':headers['Cache-Control']});res.end();return true}
+  if(range){
+    const match=/bytes=(\d*)-(\d*)/.exec(range);
+    if(match){const start=match[1]?Number(match[1]):0,end=match[2]?Math.min(Number(match[2]),encStat.size-1):encStat.size-1;if(start<=end&&start<encStat.size){res.writeHead(206,{...headers,'Content-Range':`bytes ${start}-${end}/${encStat.size}`,'Content-Length':end-start+1});const stream=fs.createReadStream(encCacheFile,{start,end,highWaterMark:SMB_STREAM_HWM}),tracker=trackLoadStream(req,res,loadSession,decoded,encStat.size,start);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);return true}}
+    res.writeHead(416,{'Content-Range':`bytes */${encStat.size}`});return res.end(),true;
+  }
+  res.writeHead(200,{...headers,'Content-Length':encStat.size});
+  if(req.method==='HEAD'){res.end();return true}
+  const stream=fs.createReadStream(encCacheFile,{highWaterMark:SMB_STREAM_HWM}),tracker=trackLoadStream(req,res,loadSession,decoded,encStat.size);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);
   return true;
 }
 
 const requestHandler=async(req,res)=>{
+  res.__mistReq=req;
   try{
     const rawPath=String(req.url||'').split('?')[0];if(rawPath.startsWith('/api/rgss/')&&/(?:^|\/)(?:\.\.|%2e%2e)(?:\/|%2f|$)/i.test(rawPath))return text(res,400,'路径无效');
     const url=new URL(req.url,'http://localhost'),p=url.pathname;
-    const secureRedirect=buildKrkrHttpsRedirect({encrypted:Boolean(req.socket.encrypted),forwardedProto:req.headers['x-forwarded-proto'],forwardedHost:req.headers['x-forwarded-host']||req.headers.host,trustForwardedHeaders:Boolean(config.proxy?.trustForwardedHeaders),url,httpsConfig:config.https,isKrkrGame:id=>games.some(game=>game.id===id&&game.type==='game'&&game.engine==='krkr2')});
+    const secureRedirect=buildKrkrHttpsRedirect({encrypted:Boolean(req.socket?.encrypted),forwardedProto:req.headers['x-forwarded-proto'],forwardedHost:req.headers['x-forwarded-host']||reqHostOf(req),trustForwardedHeaders:Boolean(config.proxy?.trustForwardedHeaders),url,httpsConfig:config.https,isKrkrGame:id=>{const g=findGame(id);return Boolean(g&&g.type==='game'&&g.engine==='krkr2')}});
     if(secureRedirect){res.writeHead(307,{Location:secureRedirect,'Cache-Control':'no-store'});return res.end()}
     if(p==='/api/auth/registration'&&req.method==='GET')return json(res,200,{mode:settings.registration.mode});
-    if(p==='/api/auth/login'&&req.method==='POST'){const body=await readBody(req),username=String(body.username||'').trim();const lk=loginGuardKey('login',username);if(loginRateLimited(res,lk))return;if(username===authConfig().adminUsername&&passwordValid(body.password)){clearLoginFailures(lk);return sendAuth(res,{username,role:'admin'})}const account=users.accounts.find(x=>x.usernameKey===usernameKey(username)&&x.status!=='pending');if(!account||!accountPasswordValid(account,body.password)){noteLoginFailure(lk);return json(res,401,{error:'账号或密码错误'})}clearLoginFailures(lk);return sendAuth(res,{id:account.id,username:account.username,role:'user'})}
-    if(p==='/api/auth/register'&&req.method==='POST'){const body=await readBody(req),username=String(body.username||'').trim(),password=String(body.password||'');if(settings.registration.mode==='closed')return json(res,403,{error:'注册已关闭'});if(!/^[\p{L}\p{N}_-]{2,32}$/u.test(username))return json(res,400,{error:'用户名需为 2 到 32 个中文、字母、数字、下划线或短横线'});if(password.length<4||password.length>128)return json(res,400,{error:'密码长度需为 4 到 128 个字符'});const key=usernameKey(username);if(key===usernameKey(authConfig().adminUsername)||users.accounts.some(x=>x.usernameKey===key))return json(res,409,{error:'用户名已存在'});const salt=crypto.randomBytes(16).toString('hex'),account={id:crypto.randomUUID(),username,usernameKey:key,passwordSalt:salt,passwordHash:crypto.scryptSync(password,salt,64).toString('hex'),createdAt:new Date().toISOString()};if(settings.registration.mode==='approval'){account.status='pending';users.accounts.push(account);await saveUsers();return json(res,202,{pending:true,message:'注册申请已提交，请等待管理员审核'})}users.accounts.push(account);await saveUsers();return sendAuth(res,{id:account.id,username,role:'user'},201)}
-    if(p==='/api/auth/guest'&&req.method==='POST'){const body=await readBody(req);const gk=loginGuardKey('guest','shared');if(loginRateLimited(res,gk))return;if(!guestPasswordValid(body.password)){noteLoginFailure(gk);return json(res,401,{error:'游客访问密码错误'})}clearLoginFailures(gk);return sendAuth(res,{username:'guest',role:'guest'})}
+    if(p==='/api/auth/login'&&req.method==='POST'){const body=await readBody(req),username=String(body.username||'').trim();const lk=loginGuardKey('login',username);if(loginRateLimited(res,lk))return;if(username===authConfig().adminUsername&&await passwordValid(body.password)){clearLoginFailures(lk);return sendAuth(res,{username,role:'admin'})}const account=users.accounts.find(x=>x.usernameKey===usernameKey(username)&&x.status!=='pending');if(!account||!await accountPasswordValid(account,body.password)){noteLoginFailure(lk);return json(res,401,{error:'账号或密码错误'})}clearLoginFailures(lk);return sendAuth(res,{id:account.id,username:account.username,role:'user'})}
+    if(p==='/api/auth/register'&&req.method==='POST'){const body=await readBody(req),username=String(body.username||'').trim(),password=String(body.password||'');if(settings.registration.mode==='closed')return json(res,403,{error:'注册已关闭'});if(!/^[\p{L}\p{N}_-]{2,32}$/u.test(username))return json(res,400,{error:'用户名需为 2 到 32 个中文、字母、数字、下划线或短横线'});if(password.length<4||password.length>128)return json(res,400,{error:'密码长度需为 4 到 128 个字符'});const key=usernameKey(username);if(key===usernameKey(authConfig().adminUsername)||users.accounts.some(x=>x.usernameKey===key))return json(res,409,{error:'用户名已存在'});const salt=crypto.randomBytes(16).toString('hex'),hashBuf=await scryptAsync(password,salt,64),account={id:crypto.randomUUID(),username,usernameKey:key,passwordSalt:salt,passwordHash:hashBuf.toString('hex'),createdAt:new Date().toISOString()};if(settings.registration.mode==='approval'){account.status='pending';users.accounts.push(account);await saveUsers();return json(res,202,{pending:true,message:'注册申请已提交，请等待管理员审核'})}users.accounts.push(account);await saveUsers();return sendAuth(res,{id:account.id,username,role:'user'},201)}
+    if(p==='/api/auth/guest'&&req.method==='POST'){const body=await readBody(req);const gk=loginGuardKey('guest','shared');if(loginRateLimited(res,gk))return;if(!await guestPasswordValid(body.password)){noteLoginFailure(gk);return json(res,401,{error:'游客访问密码错误'})}clearLoginFailures(gk);return sendAuth(res,{username:'guest',role:'guest'})}
     if(p==='/api/auth/logout'&&req.method==='POST'){res.writeHead(200,{'Content-Type':'application/json; charset=utf-8','Set-Cookie':sessionCookie('',0)});return res.end('{"ok":true}')}
     const user=AUTH_ENABLED?currentUser(req):{username:'test-admin',role:'admin'};
     if(p==='/api/auth/me'){if(!user)return json(res,401,{error:'未登录'});return json(res,200,{user:capabilities(user)})}
@@ -2036,7 +2335,7 @@ const requestHandler=async(req,res)=>{
     if(p==='/api/games' && req.method==='GET')return json(res,200,{games:games.map(game=>gameView(game,user))});
     if(p==='/api/accounts'&&req.method==='GET')return json(res,200,{accounts:users.accounts.filter(x=>x.status!=='pending').map(publicAccount),pendingAccounts:users.accounts.filter(x=>x.status==='pending').map(publicPendingAccount)});
     if(p==='/api/auth/registration'&&req.method==='PATCH'){const body=await readBody(req),mode=String(body.mode||'');if(!['open','approval','closed'].includes(mode))return json(res,400,{error:'注册模式无效'});settings.registration={mode,updatedAt:new Date().toISOString()};await saveSettings();return json(res,200,{mode,updatedAt:settings.registration.updatedAt})}
-    if(p==='/api/settings/guest-access'&&req.method==='PATCH'){const body=await readBody(req),password=String(body.password||'');if(password.length<1||password.length>128)return json(res,400,{error:'游客访问密码长度需为 1 到 128 个字符'});const salt=crypto.randomBytes(16).toString('hex');settings.guestAccess={passwordSalt:salt,passwordHash:crypto.scryptSync(password,salt,64).toString('hex'),sessionVersion:settings.guestAccess.sessionVersion+1,updatedAt:new Date().toISOString()};await saveSettings();return json(res,200,{ok:true,updatedAt:settings.guestAccess.updatedAt})}
+    if(p==='/api/settings/guest-access'&&req.method==='PATCH'){const body=await readBody(req),password=String(body.password||'');if(password.length<1||password.length>128)return json(res,400,{error:'游客访问密码长度需为 1 到 128 个字符'});const salt=crypto.randomBytes(16).toString('hex'),hashBuf=await scryptAsync(password,salt,64);settings.guestAccess={passwordSalt:salt,passwordHash:hashBuf.toString('hex'),sessionVersion:settings.guestAccess.sessionVersion+1,updatedAt:new Date().toISOString()};await saveSettings();return json(res,200,{ok:true,updatedAt:settings.guestAccess.updatedAt})}
     let pendingMatch=p.match(/^\/api\/accounts\/([^/]+)\/(approve|reject)$/);if(pendingMatch&&req.method==='POST'){const index=users.accounts.findIndex(x=>x.id===pendingMatch[1]&&x.status==='pending');if(index<0)return json(res,404,{error:'待审核账号不存在'});const account=users.accounts[index];if(pendingMatch[2]==='approve'){delete account.status;account.approvedAt=new Date().toISOString();await saveUsers();return json(res,200,{account:publicAccount(account)})}users.accounts.splice(index,1);await saveUsers();return json(res,200,{rejected:publicPendingAccount(account)})}
     let accountMatch=p.match(/^\/api\/accounts\/([^/]+)$/);if(accountMatch&&req.method==='DELETE'){const index=users.accounts.findIndex(x=>x.id===accountMatch[1]);if(index<0)return json(res,404,{error:'账号不存在'});const [account]=users.accounts.splice(index,1);for(const votes of Object.values(ratings.games))if(votes&&typeof votes==='object')delete votes[account.id];for(const [gameId,list] of Object.entries(comments.games)){comments.games[gameId]=list.filter(x=>x.userId!==account.id).map(x=>({...x,likedBy:(x.likedBy||[]).filter(id=>id!==account.id)}));if(!comments.games[gameId].length)delete comments.games[gameId]}delete favorites.users[account.id];await fsp.rm(path.join(USER_SAVE_DIR,gameSaveUserKey({role:'user',id:account.id})),{recursive:true,force:true});await saveUsers();await saveRatings();await saveComments();await saveFavorites();return json(res,200,{removed:publicAccount(account)})}
     if(p==='/api/browse' && req.method==='GET'){const type=url.searchParams.get('type')==='recollection'?'recollection':'game';return json(res,200,await listDirectory(url.searchParams.get('path')||'',type))}
@@ -2111,15 +2410,18 @@ const requestHandler=async(req,res)=>{
       const body=Buffer.from(translationBridge(m[1]));res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':body.length,'Cache-Control':'no-store'});return res.end(body);
     }
     m=p.match(/^\/api\/game-translation\/([^/]+)$/); if(m&&req.method==='GET'){
-      const game=games.find(g=>g.id===m[1]);if(!game)return json(res,404,{error:'游戏不存在'});const data=await translationMap(game);if(!data)return json(res,404,{error:'没有找到有效翻译文件'});return json(res,200,data);
+      const game=findGame(m[1]);if(!game)return json(res,404,{error:'游戏不存在'});const entry=await translationMap(game);if(!entry)return json(res,404,{error:'没有找到有效翻译文件'});
+      if(etagMatches(req,entry.etag)){res.writeHead(304,{'ETag':entry.etag,'Cache-Control':'no-cache','Vary':'Accept-Encoding'});return res.end()}
+      if(acceptsGzip(req)&&entry.gzipBuf.length<entry.jsonBuf.length){res.writeHead(200,{'Content-Type':'application/json; charset=utf-8','Content-Encoding':'gzip','Vary':'Accept-Encoding','ETag':entry.etag,'Cache-Control':'no-cache','Content-Length':entry.gzipBuf.length});return res.end(entry.gzipBuf)}
+      res.writeHead(200,{'Content-Type':'application/json; charset=utf-8','Vary':'Accept-Encoding','ETag':entry.etag,'Cache-Control':'no-cache','Content-Length':entry.jsonBuf.length});return res.end(entry.jsonBuf);
     }
     m=p.match(/^\/api\/flower-text-list\/([^/]+)$/);if(m&&req.method==='GET'){
       const game=games.find(g=>g.id===m[1]);if(!game)return json(res,404,{error:'游戏不存在'});const root=await gameRootFor(game),textDir=path.join(root,'text');const entries=await fsp.readdir(textDir).catch(()=>[]);return json(res,200,entries.filter(n=>n.endsWith('.csv')));
     }
     if(p==='/api/mv-prosave-unwrap'&&req.method==='POST'){const raw=await readRawBody(req);const prefix='@@__FMOO_PROSAVE__@@',bodyText=raw.toString('utf8');if(!bodyText.startsWith(prefix))return text(res,400,'不是 ProSave 格式');try{const json=zlib.inflateRawSync(Buffer.from(bodyText.slice(prefix.length),'base64'));res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Content-Length':json.length,'Cache-Control':'no-store'});return res.end(json)}catch(e){return text(res,400,'ProSave 解压失败')}}
     m=p.match(/^\/api\/game-saves\/([^/]+)(?:\/([^/]+))?$/); if(m){
-      const game=games.find(g=>g.id===m[1]);if(!game)return json(res,404,{error:'游戏不存在'});const root=await gameRootFor(game),name=m[2]?decodeURIComponent(m[2]):null;
-      if(name&&!SAVE_NAME.test(name))return json(res,400,{error:'存档名称无效'});
+      const game=findGame(m[1]);if(!game)return json(res,404,{error:'游戏不存在'});const root=await gameRootFor(game),meta=await saveMeta(root),name=m[2]?decodeURIComponent(m[2]):null;
+      if(name&&!isValidSaveName(name,meta.engine))return json(res,400,{error:'存档名称无效'});
       if(!name&&req.method==='GET')return json(res,200,await listSaves(root,game.id,user));
       if(name&&req.method==='GET')return await serveSave(req,res,user,root,game.id,name);
       if(name&&req.method==='PUT')return await writeSave(req,res,user,root,game.id,name);
@@ -2141,8 +2443,8 @@ const requestHandler=async(req,res)=>{
       if(!/^[A-Za-z0-9_\-]+$/.test(folder))return json(res,400,{error:'目录名无效'});
       const root=await gameRootFor(game),dir=path.join(root,'img','pictures',folder);
       const entries=await fsp.readdir(dir).catch(()=>[]);
-      // 过滤 png/jpg/jpeg/rpgmvp + 排序 + 剥扩展名 + 同名去重（对齐 CGGallery / SubFolderPicture 原语义超集）
-      const files=[],seen=new Set();for(const f of entries.filter(f=>/\.(?:png|jpe?g|rpgmvp)$/i.test(f)).sort()){const b=f.replace(/\.(?:png|jpe?g|rpgmvp)$/i,'');if(seen.has(b))continue;seen.add(b);files.push(folder+'/'+b)}
+      // 过滤 png/jpg/jpeg/rpgmvp/png_ + 排序 + 剥扩展名 + 同名去重（对齐 CGGallery / SubFolderPicture 原语义并覆盖 MZ 加密图）
+      const files=[],seen=new Set();for(const f of entries.filter(f=>/\.(?:png|jpe?g|rpgmvp|png_)$/i.test(f)).sort()){const b=f.replace(/\.(?:png|jpe?g|rpgmvp|png_)$/i,'');if(seen.has(b))continue;seen.add(b);files.push(folder+'/'+b)}
       return json(res,200,files);
     }
     m=p.match(/^\/api\/rgss\/([^/]+)\/manifest$/);if(m&&req.method==='GET'){
@@ -2175,15 +2477,15 @@ const requestHandler=async(req,res)=>{
       const output=Buffer.from(source+'\n;window.__mistMvSaveInstall && window.__mistMvSaveInstall();\n');res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});return res.end(output);
     }
     m=p.match(/^\/games\/([^/]+)\/js\/rmmz_managers\.js$/); if(m){
-      const game=games.find(g=>g.id===m[1]);if(!game)return text(res,404,'游戏不存在');
-      const file=path.join(await gameRootFor(game),'js','rmmz_managers.js'),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
-      const wasm=await fsp.readFile(path.join(await gameRootFor(game),'js','rmmz_core.dat')).catch(()=>null),guarded=mzLocalFileWebNoopCompat(source),compat=protectedMzDatabaseCompat(guarded,wasm),manager=hirokaManagerCompat(await compatMatches(game,'hiroka'),guarded),output=Buffer.from(manager+compat+pluginLoaderCompat()+knsRejectStopGuard(source)+((await compatMatches(game,'xyouRoom'))?cgRoomSwitchFix():'')+'\n;window.__mistSaveInstall && window.__mistSaveInstall();window.__mistTranslationInstall && window.__mistTranslationInstall();\n');res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});return res.end(output);
+      const game=findGame(m[1]);if(!game)return text(res,404,'游戏不存在');
+      const root=await gameRootFor(game),file=path.join(root,'js','rmmz_managers.js'),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
+      const wasm=await fsp.readFile(path.join(root,'js','rmmz_core.dat')).catch(()=>null),guarded=audioNullSaveCompat(mzLocalFileWebNoopCompat(source)),compat=protectedMzDatabaseCompat(guarded,wasm),manager=hirokaManagerCompat(await compatMatches(game,'hiroka'),guarded),output=Buffer.from(manager+compat+pluginLoaderCompat()+knsRejectStopGuard(source)+((await compatMatches(game,'fileExistsGuard'))?fileExistsGuardFix(game.id):'')+((await compatMatches(game,'xyouRoom'))?cgRoomSwitchFix():'')+'\n;window.__mistSaveInstall && window.__mistSaveInstall();window.__mistTranslationInstall && window.__mistTranslationInstall();\n');return serveCompatBuffer(req,res,output,'text/javascript; charset=utf-8','/js/rmmz_managers.js',requestLoadSession(req,m[1]));
     }
     m=p.match(/^\/games\/([^/]+)\/js\/rpg_managers\.js$/); if(m){
-      const game=games.find(g=>g.id===m[1]);if(!game)return text(res,404,'游戏不存在');
-      const file=path.join(await gameRootFor(game),'js','rpg_managers.js'),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
-      if(await compatMatches(game,'nupu'))return await serveNupuManagersCompat(req,res,await gameRootFor(game),game.id);
-      const guarded=audioNullSaveCompat(source),compat=protectedMvDatabaseCompat(guarded),manager=drillGfttLoaderCompat(await compatMatches(game,'gftt'),guarded),output=Buffer.from(manager+compat+pluginLoaderCompat()+((await compatMatches(game,'fileExistsGuard'))?fileExistsGuardFix(game.id):'')+'\n;window.__mistMvSaveInstall && window.__mistMvSaveInstall();window.__mistTranslationInstall && window.__mistTranslationInstall();\n');res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});return res.end(output);
+      const game=findGame(m[1]);if(!game)return text(res,404,'游戏不存在');
+      const root=await gameRootFor(game),file=path.join(root,'js','rpg_managers.js'),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
+      if(await compatMatches(game,'nupu'))return await serveNupuManagersCompat(req,res,root,game.id);
+      const guarded=audioNullSaveCompat(source),compat=protectedMvDatabaseCompat(guarded),manager=drillGfttLoaderCompat(await compatMatches(game,'gftt'),guarded),output=Buffer.from(manager+compat+pluginLoaderCompat()+((await compatMatches(game,'fileExistsGuard'))?fileExistsGuardFix(game.id):'')+'\n;window.__mistMvSaveInstall && window.__mistMvSaveInstall();window.__mistTranslationInstall && window.__mistTranslationInstall();\n');return serveCompatBuffer(req,res,output,'text/javascript; charset=utf-8','/js/rpg_managers.js',requestLoadSession(req,m[1]));
     }
     m=p.match(/^\/recollections\/([^/]+)(\/.*)?$/);if(m){
       const item=games.find(g=>g.id===m[1]&&g.type==='recollection');if(!item)return text(res,404,'回想网页不存在');
@@ -2210,17 +2512,17 @@ const requestHandler=async(req,res)=>{
       const sub=m[2]||'/';
       if(sub==='/' ){res.writeHead(302,{Location:`/krkr-runtime/${game.id}/index.html?game=${encodeURIComponent(`/api/krkr/${game.id}/game.zip`)}&entry=data.xp3&space=${encodeURIComponent(game.id)}${(await (async()=>{try{const kroot=await resolveSource(game.sourcePath);let kb=0;for(const f of(game.xp3Files||[])){const st=await fsp.stat(path.join(kroot,f)).catch(()=>null);if(st)kb+=st.size}return kb}catch{return 0}})())>314572800?'&loadMode=lazy':''}`,'Cache-Control':'no-store',...krkrIsolation});return res.end()}
       if(sub==='/index.html'){const src=await fsp.readFile(path.join(KRKR_RUNTIME_DIR,'index.html'),'utf8').catch(()=>null);if(src!==null){const manifests=Object.fromEntries(Object.entries(config.krkrBundledSaveFiles||{}).map(([id,files])=>[id,{version:'config-v2',dir:((config.krkrSaveDirs||{})[id]||undefined),files:Object.entries(files||{}).map(([name,size])=>({name,size:Number(size)}))}]));const script=`<script>window.__mistBundledSaveManifests=${JSON.stringify(manifests)};window.__mistKrkrSaveDirs=${JSON.stringify(Object.values(config.krkrSaveDirs||{}))};</script>`;const injected=src.includes('</head>')?src.replace('</head>',script+'</head>'):script+src;const body=Buffer.from(injected);res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Content-Length':body.length,'Cache-Control':'no-store',...krkrIsolation});return res.end(body)}}
-      return await serveFile(req,res,KRKR_RUNTIME_DIR,sub,'no-store',null,krkrIsolation,true);
+      return await serveFile(req,res,KRKR_RUNTIME_DIR,sub,'no-cache',null,krkrIsolation,true);
     }
     m=p.match(/^\/games\/([^/]+)(\/.*)?$/); if(m){
-      const game=games.find(g=>g.id===m[1]&&g.type==='game'); if(!game) return text(res,404,'游戏不存在');
+      const game=findGame(m[1]); if(!game||game.type!=='game') return text(res,404,'游戏不存在');
       const [drsBoost,nwjs,hiroka,itanki,flowerCore,wataridori,steamworks,externMessage,eli]=await Promise.all([compatMatches(game,'drsBoost'),compatMatches(game,'nwjsShim'),compatMatches(game,'hiroka'),compatMatches(game,'itanki'),compatMatches(game,'flowerCore'),compatMatches(game,'wataridori'),compatMatches(game,'steamworks'),compatMatches(game,'externMessage'),compatMatches(game,'eli')]);
       if(game.engine==='krkr2'){const sub=m[2]||'/';if(sub==='/' ){res.writeHead(302,{Location:`/krkr-runtime/${game.id}/`,'Cache-Control':'no-store'});return res.end()}return text(res,404,'KRKR 资源由浏览器运行时提供')}
       const baseRoot=await gameRootFor(game);let sub=m[2]||'/';try{const dec=decodeURIComponent(sub);if(dec!==sub&&!/[\\]|(^|\/)\.\.(\/|$)/.test(dec))sub=dec}catch{}sub=sub.replace(/^\/js\/plugins\/\.mistv\/[^/]+\//,'/js/plugins/');const root=await resourceRootFor(game,sub,baseRoot),loadSession=requestLoadSession(req,m[1]);
       if(await isGodotWeb(baseRoot)){const red=godotWebHttpsRedirect({req,url,httpsConfig:config.https});if(red){res.writeHead(302,{Location:red,'Cache-Control':'no-store'});return res.end()}return await serveGodotWeb(req,res,{serveFile,text,json},game,baseRoot,sub,loadSession,m[1])}
       if(await isGameCreatorWeb(baseRoot)){const gcres=await serveGameCreatorSave(req,res,{serveFile,text,json},baseRoot,sub);if(gcres!==undefined)return gcres}
       if(sub.startsWith('/@mist/')){const nm=sub.slice(7);if(!nm||nm.includes('..')||nm.includes('/')||nm.includes(String.fromCharCode(92)))return text(res,404,'资源不存在');return await serveFile(req,res,path.join(DATA_DIR,'mist-media',m[1]),'/'+nm,'public, max-age=86400')}if(url.searchParams.get('mistprobe')==='1'){const probeFile=safeJoin(root,sub),probeStat=probeFile?await fsp.stat(probeFile).catch(()=>null):null;res.writeHead(probeStat?.isFile()?200:404,{'Content-Type':'text/plain; charset=utf-8','Content-Length':0,'Cache-Control':'no-store'});return res.end()}if(sub==='/'||sub==='/index.html')return await serveGameIndex(res,baseRoot,m[1]);
-      if(sub==='/js/main.js')return await serveMainCompat(req,res,root,game.id,loadSession);if(sub==='/js/plugins.js')return await servePluginListCompat(req,res,root,loadSession,game.id);if(sub==='/js/plugins/TS_CommonSave.js')return await serveTSCommonSaveCompat(req,res,root,loadSession);if(drsBoost&&sub==='/js/plugins/DRS_BoostEngine.js')return await serveDrsBoostEngineCompat(req,res,root,game.id,loadSession);if(nwjs&&sub==='/js/plugins/DRS_BoostEngineMV.js')return await serveDrsBoostEngineCompat(req,res,root,game.id,loadSession,'DRS_BoostEngineMV.js');if(hiroka&&new RegExp(`^/js/plugins/(?:${HIROKA_PLUGIN_DIR}/)?(?:PluginUtils|AsyncLoadImage|AdvExtention|FontDictionary)\\.js$`).test(sub))return await serveHirokaPluginCompat(req,res,root,game.id,path.basename(sub,'.js'),loadSession);if(/^\/js\/plugins\/(?:Text2Frame|del_Text2Frame|del_CBR_LoadAllMapFile)\.js$/.test(sub))return await serveText2FrameCompat(req,res,root,path.basename(sub,'.js'),loadSession);if(sub==='/js/plugins/CommonSave.js')return await serveCommonSaveCompat(req,res,root,loadSession);if(/^\/js\/plugins\/(?:TS_ReplayMode|TS_Decode)\.js$/.test(sub))return await serveScenarioPluginCompat(req,res,root,path.basename(sub,'.js'),loadSession);if(/^\/js\/plugins\/(?:TitleExtra|CGGallery|EventGallery|SubFolderPicture)\.js$/.test(sub))return await serveGalleryUnlockCompat(req,res,root,game.id,path.basename(sub,'.js'),loadSession);if(sub==='/js/plugins/CsvAutoLoader.js')return await serveCsvAutoLoaderCompat(req,res,root,loadSession);if(sub==='/js/plugins/mtool_translator.js')return await serveMtoolFastCompat(req,res,root,loadSession);if(sub==='/lng.txt'){const lngSrc=await fsp.readFile(path.join(root,'..','lng.txt')).catch(()=>null)||await fsp.readFile(path.join(root,'lng.txt')).catch(()=>null);if(!lngSrc)return text(res,404,'文件不存在');res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Content-Length':lngSrc.length,'Cache-Control':'no-store'});return res.end(lngSrc)}if(sub==='/js/plugins/JsScript76Set.js')return await serveJsScript76SetCompat(req,res,root,loadSession);if(sub==='/js/plugins/JsScript64Set.js')return await serveJsScript64SetCompat(req,res,root,loadSession);if(sub==='/js/plugins/PicturePointColor.js')return await servePicturePointColorCompat(req,res,root,loadSession);if(sub==='/js/plugins/SaveSlotCustom.js')return await serveSaveSlotCustomCompat(req,res,root,loadSession);if(sub==='/js/plugins/DRS_AllDataExtractor.js')return await serveDevExtractorCompat(req,res,root,loadSession);if(sub==='/js/plugins/Movie.js')return await serveMovieFPluginCompat(req,res,root,loadSession);if(sub==='/js/plugins/Sakura_MapNameExtend.js')return await serveSakuraMapNameCompat(req,res,root,loadSession);if(sub==='/js/plugins/SoR_DataNoteExtension_MZ.js')return await serveSoRDataNoteCompat(req,res,root,loadSession);if(sub==='/js/plugins/MoviePicture.js')return await serveMoviePictureCompat(req,res,root,loadSession);if(sub==='/js/plugins/Ayatam_AdvancedCharacterGraphics.js')return await serveAyatamCompat(req,res,root,baseRoot,loadSession);if(sub==='/js/plugins/enc_lv2d.js')return await serveEncLv2dCompat(req,res,root,loadSession);if(itanki&&(sub==='/js/plugins/DKTools.js'||sub==='/js/plugins/DKTools.v5.js'))return await serveItankiDKToolsCompat(req,res,root,sub,loadSession);if(itanki&&sub==='/js/plugins/live2d/cubism4ForMZ.js')return await serveItankiCubismCompat(req,res,root,loadSession);if(sub==='/js/plugins/FlowerCore.js'&&flowerCore)return await serveFlowerCoreCompat(req,res,root,loadSession);if(sub==='/js/plugins/Wataridori_AddFileSystem.js'&&wataridori)return await serveWataridoriCompat(req,res,root,loadSession);if(sub==='/js/plugins/Torigoya_Achievement2.js'&&wataridori)return await serveTorigoyaAchievementCompat(req,res,root,loadSession);if(sub==='/js/plugins/NekoGakuen_SteamworksAPI.js'&&steamworks)return await serveSteamworksCompat(req,res,root,loadSession);if(sub==='/js/plugins/Ramza_PreTitleSplash_MZ.js')return await serveRamzaSplashCompat(req,res,root,loadSession);if(sub==='/js/plugins/Chimaki_Lang.js')return await serveChimakiLangCompat(req,res,root,loadSession);if(sub==='/js/plugins/villaA_AnimationTitleButtonFilter1.js')return await serveVillaAAnimationTitleCompat(req,res,root,loadSession);if(sub==='/js/plugins/CGMZ_SplashScreen.js')return await serveCycloneSplashCompat(req,res,root,loadSession);if(sub==='/js/plugins/stwv_allDataFlag.js')return await serveStwvAllDataFlagCompat(req,res,root,loadSession);if(sub==='/data/ExternMessage_en.csv'&&externMessage)return await serveExternMessageCsvCompat(req,res,root,loadSession);if(sub==='/data/CommonEvents.json')return await serveCommonEventsCompat(req,res,root,loadSession);if(sub==='/js/rpg_core.js'||sub==='/js/rmmz_core.js')return await serveCoreWithCompat(req,res,root,path.basename(sub),loadSession,game.id);if(hiroka&&/\.(?:png_?|ogg_?)$/i.test(sub)){const r=await serveHirokaEncryptedCompat(req,res,root,sub,loadSession,game.id);if(r!==null)return r}if(eli){const r=await serveEliPictureCompat(req,res,root,sub,loadSession);if(r!==null)return r}if(itanki){const r=await serveItankiStampCompat(req,res,sub,loadSession);if(r!==null)return r;const r2=await serveItankiLocaleCompat(req,res,root,sub,loadSession);if(r2!==null)return r2}if(sub.startsWith('/img/')){const at=await serveAtlasCompat(req,res,root,sub);if(at!==null)return at;const r=await serveImageTextureCompat(req,res,root,sub);if(r!==null)return r;const r2=await serveMissingImageFallback(req,res,root,sub);if(r2!==null)return r2}if(/\.m4a$/i.test(sub)&&await serveM4aFallback(req,res,root,sub,game.id,loadSession))return;if(/\.rpgmvm$/i.test(sub)&&await serveEncryptedAudioM4a(req,res,root,sub,game,loadSession))return;if(/^\/js\/plugins\/.+\.js$/i.test(sub)){const r=await servePluginMarkerStripCompat(req,res,root,sub,loadSession);if(r!==null)return r}return await serveFile(req,res,root,sub,'public, max-age=86400',loadSession);
+      if(sub==='/js/main.js')return await serveMainCompat(req,res,root,game.id,loadSession);if(sub==='/js/plugins.js')return await servePluginListCompat(req,res,root,loadSession,game.id);if(sub==='/js/plugins/TS_CommonSave.js')return await serveTSCommonSaveCompat(req,res,root,loadSession);if(drsBoost&&sub==='/js/plugins/DRS_BoostEngine.js')return await serveDrsBoostEngineCompat(req,res,root,game.id,loadSession);if(nwjs&&sub==='/js/plugins/DRS_BoostEngineMV.js')return await serveDrsBoostEngineCompat(req,res,root,game.id,loadSession,'DRS_BoostEngineMV.js');if(hiroka&&new RegExp(`^/js/plugins/(?:${HIROKA_PLUGIN_DIR}/)?(?:PluginUtils|AsyncLoadImage|AdvExtention|FontDictionary)\\.js$`).test(sub))return await serveHirokaPluginCompat(req,res,root,game.id,path.basename(sub,'.js'),loadSession);if(/^\/js\/plugins\/(?:Text2Frame|del_Text2Frame|del_CBR_LoadAllMapFile)\.js$/.test(sub))return await serveText2FrameCompat(req,res,root,path.basename(sub,'.js'),loadSession);if(sub==='/js/plugins/CommonSave.js')return await serveCommonSaveCompat(req,res,root,loadSession);if(/^\/js\/plugins\/(?:TS_ReplayMode|TS_Decode)\.js$/.test(sub))return await serveScenarioPluginCompat(req,res,root,path.basename(sub,'.js'),loadSession);if(/^\/js\/plugins\/(?:TitleExtra|CGGallery|EventGallery|SubFolderPicture)\.js$/.test(sub))return await serveGalleryUnlockCompat(req,res,root,game.id,path.basename(sub,'.js'),loadSession);if(sub==='/js/plugins/CsvAutoLoader.js')return await serveCsvAutoLoaderCompat(req,res,root,loadSession);if(sub==='/js/plugins/mtool_translator.js')return await serveMtoolFastCompat(req,res,root,loadSession);if(sub==='/lng.txt'){const lngSrc=await fsp.readFile(path.join(root,'..','lng.txt')).catch(()=>null)||await fsp.readFile(path.join(root,'lng.txt')).catch(()=>null);if(!lngSrc)return text(res,404,'文件不存在');res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Content-Length':lngSrc.length,'Cache-Control':'no-store'});return res.end(lngSrc)}if(sub==='/js/plugins/JsScript76Set.js')return await serveJsScript76SetCompat(req,res,root,loadSession);if(sub==='/js/plugins/JsScript64Set.js')return await serveJsScript64SetCompat(req,res,root,loadSession);if(sub==='/js/plugins/PicturePointColor.js')return await servePicturePointColorCompat(req,res,root,loadSession);if(sub==='/js/plugins/SaveSlotCustom.js')return await serveSaveSlotCustomCompat(req,res,root,loadSession);if(sub==='/js/plugins/DRS_AllDataExtractor.js')return await serveDevExtractorCompat(req,res,root,loadSession);if(sub==='/js/plugins/Movie.js')return await serveMovieFPluginCompat(req,res,root,loadSession);if(sub==='/js/plugins/Sakura_MapNameExtend.js')return await serveSakuraMapNameCompat(req,res,root,loadSession);if(sub==='/js/plugins/SoR_DataNoteExtension_MZ.js')return await serveSoRDataNoteCompat(req,res,root,loadSession);if(sub==='/js/plugins/MoviePicture.js')return await serveMoviePictureCompat(req,res,root,loadSession);if(sub==='/js/plugins/Ayatam_AdvancedCharacterGraphics.js')return await serveAyatamCompat(req,res,root,baseRoot,loadSession);if(sub==='/js/plugins/enc_lv2d.js')return await serveEncLv2dCompat(req,res,root,loadSession);if(itanki&&(sub==='/js/plugins/DKTools.js'||sub==='/js/plugins/DKTools.v5.js'))return await serveItankiDKToolsCompat(req,res,root,sub,loadSession);if(itanki&&sub==='/js/plugins/live2d/cubism4ForMZ.js')return await serveItankiCubismCompat(req,res,root,loadSession);if(sub==='/js/plugins/FlowerCore.js'&&flowerCore)return await serveFlowerCoreCompat(req,res,root,loadSession);if(sub==='/js/plugins/Wataridori_AddFileSystem.js'&&wataridori)return await serveWataridoriCompat(req,res,root,loadSession);if(sub==='/js/plugins/Torigoya_Achievement2.js'&&wataridori)return await serveTorigoyaAchievementCompat(req,res,root,loadSession);if(sub==='/js/plugins/NekoGakuen_SteamworksAPI.js'&&steamworks)return await serveSteamworksCompat(req,res,root,loadSession);if(sub==='/js/plugins/Ramza_PreTitleSplash_MZ.js')return await serveRamzaSplashCompat(req,res,root,loadSession);if(sub==='/js/plugins/Chimaki_Lang.js')return await serveChimakiLangCompat(req,res,root,loadSession);if(sub==='/js/plugins/villaA_AnimationTitleButtonFilter1.js')return await serveVillaAAnimationTitleCompat(req,res,root,loadSession);if(sub==='/js/plugins/CGMZ_SplashScreen.js')return await serveCycloneSplashCompat(req,res,root,loadSession);if(sub==='/js/plugins/stwv_allDataFlag.js')return await serveStwvAllDataFlagCompat(req,res,root,loadSession);if(sub==='/data/ExternMessage_en.csv'&&externMessage)return await serveExternMessageCsvCompat(req,res,root,loadSession);if(sub==='/data/CommonEvents.json')return await serveCommonEventsCompat(req,res,root,loadSession);if(sub==='/js/rpg_core.js'||sub==='/js/rmmz_core.js')return await serveCoreWithCompat(req,res,root,path.basename(sub),loadSession,game.id);if(hiroka&&/\.(?:png_?|ogg_?)$/i.test(sub)){const r=await serveHirokaEncryptedCompat(req,res,root,sub,loadSession,game.id);if(r!==null)return r}if(eli){const r=await serveEliPictureCompat(req,res,root,sub,loadSession);if(r!==null)return r}if(itanki){const r=await serveItankiStampCompat(req,res,sub,loadSession);if(r!==null)return r;const r2=await serveItankiLocaleCompat(req,res,root,sub,loadSession);if(r2!==null)return r2}if(sub.startsWith('/img/')){const at=await serveAtlasCompat(req,res,root,sub);if(at!==null)return at;const r=await serveImageTextureCompat(req,res,root,sub);if(r===true)return;if(r&&typeof r==='object')return await serveFile(req,res,root,sub,'public, max-age=86400',loadSession,{},false,r);const r2=await serveMissingImageFallback(req,res,root,sub);if(r2!==null)return r2}if(/\.m4a$/i.test(sub)&&await serveM4aFallback(req,res,root,sub,game.id,loadSession))return;if(/\.rpgmvm$/i.test(sub)&&await serveEncryptedAudioM4a(req,res,root,sub,game,loadSession))return;if(/^\/js\/plugins\/.+\.js$/i.test(sub)){const r=await servePluginMarkerStripCompat(req,res,root,sub,loadSession);if(r!==null)return r}return await serveFile(req,res,root,sub,'public, max-age=86400',loadSession);
     }
     if(p==='/player.html'&&url.searchParams.get('game')){const game=games.find(g=>g.id===url.searchParams.get('game'));if(game?.engine==='krkr2')return await serveFile(req,res,PUBLIC_DIR,p,'no-cache',null,krkrIsolation);if(game&&game.type==='game'){const groot=await gameRootFor(game).catch(()=>null);if(groot&&await isGodotWeb(groot)){const red=godotWebHttpsRedirect({req,url,httpsConfig:config.https});if(red){res.writeHead(302,{Location:red,'Cache-Control':'no-store'});return res.end()}}}}
     if(p==='/config.js') return text(res,200,`window.SITE_CONFIG=${JSON.stringify({title:config.siteTitle})};`);
@@ -2233,7 +2535,7 @@ const requestHandler=async(req,res)=>{
         const body=Buffer.from(injected);res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Content-Length':body.length,'Cache-Control':'no-store',...krkrIsolation});return res.end(body);
       }
     }
-    if(p.startsWith('/krkr-runtime/'))return await serveFile(req,res,KRKR_RUNTIME_DIR,p.slice('/krkr-runtime'.length)||'/','no-store',null,{...krkrIsolation,...(p.endsWith('/sw.js')?{'Service-Worker-Allowed':'/'}:{})},true);
+    if(p.startsWith('/krkr-runtime/'))return await serveFile(req,res,KRKR_RUNTIME_DIR,p.slice('/krkr-runtime'.length)||'/','no-cache',null,{...krkrIsolation,...(p.endsWith('/sw.js')?{'Service-Worker-Allowed':'/'}:{})},true);
     return await serveFile(req,res,PUBLIC_DIR,p==='/'?'/index.html':p,'no-cache');
   }catch(error){ console.error(error); if(res.headersSent){try{res.end()}catch{}}else{json(res,error.status||500,{error:error.message||'服务器错误',...(error.code?{code:error.code}:{}),...(error.launchers?{launchers:error.launchers}:{})});} }
 };
@@ -2250,11 +2552,8 @@ server.listen(config.port,config.host,()=>console.log(`\n${config.siteTitle} HTT
 
 if(config.https?.enabled){
   const keyFile=path.resolve(ROOT,config.https.keyFile),certFile=path.resolve(ROOT,config.https.certFile);
-  const tls={key:await fsp.readFile(keyFile),cert:await fsp.readFile(certFile)};
-  const httpsServer=https.createServer(tls,requestHandler);
-  httpsServer.requestTimeout=0;
-  httpsServer.timeout=0;
-  httpsServer.keepAliveTimeout=65000;
-  httpsServer.headersTimeout=120000;
-  httpsServer.listen(config.https.port,config.host,()=>console.log(`${config.siteTitle} HTTPS 已启动：\n  本机：https://localhost:${config.https.port}\n  局域网：https://${config.https.publicHost}:${config.https.port}\n  KRKR 游戏会从 HTTP 自动转入可信安全上下文。\n`));
+  const tls={key:await fsp.readFile(keyFile),cert:await fsp.readFile(certFile),allowHTTP1:true};
+  const httpsServer=http2.createSecureServer(tls,requestHandler);
+  httpsServer.setTimeout(0);
+  httpsServer.listen(config.https.port,config.host,()=>console.log(`${config.siteTitle} HTTPS (HTTP/2 + HTTP/1.1) 已启动：\n  本机：https://localhost:${config.https.port}\n  局域网：https://${config.https.publicHost}:${config.https.port}\n  KRKR/Godot 会从 HTTP 自动转入安全上下文；浏览器访问 8788 端口自动启用 HTTP/2 多路复用。\n`));
 }

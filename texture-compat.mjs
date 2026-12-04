@@ -11,6 +11,9 @@
 // 服务端 decryptRpgImage 已按同一格式解密，本模块只补重置与加密。
 
 import { PNG } from 'pngjs';
+import { Worker } from 'node:worker_threads';
+
+const WORKER_URL = new URL('./texture-worker.mjs', import.meta.url);
 
 export const RPG_HEADER = Buffer.from('5250474d560000000003010000000000', 'hex');
 
@@ -70,6 +73,30 @@ export function downscalePng(buffer, maxSize) {
   const dst = new PNG({ width: nw, height: nh });
   resizePngPixels(src.data, dim.width, dim.height, dst.data, nw, nh);
   return PNG.sync.write(dst);
+}
+
+// 在 Worker 线程中异步降采样，避免大图 PNG 编解码阻塞 Node.js 主事件循环。
+export function downscalePngAsync(buffer, maxSize) {
+  const dim = pngDimensions(buffer);
+  if (!dim || (dim.width <= maxSize && dim.height <= maxSize)) return Promise.resolve(null);
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(WORKER_URL, { workerData: { buffer, maxSize } });
+    let settled = false;
+    worker.once('message', (result) => {
+      settled = true;
+      resolve(result ? Buffer.from(result) : null);
+    });
+    worker.once('error', (err) => {
+      if (!settled) { settled = true; reject(err); }
+    });
+    worker.once('exit', (code) => {
+      if (!settled) {
+        settled = true;
+        if (code !== 0) reject(new Error(`texture-worker exited with code ${code}`));
+        else resolve(null);
+      }
+    });
+  });
 }
 
 // 将明文 PNG 重封装为 RMMV 加密 .rpgmvp（引擎解密算法的逆操作）

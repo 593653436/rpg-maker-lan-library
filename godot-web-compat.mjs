@@ -115,7 +115,7 @@ export function godotWebHttpsRedirect({ req, url, httpsConfig }) {
   if (req.socket?.encrypted) return null;
   const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
   if (proto === 'https') return null;
-  const host = String(req.headers.host || '').replace(/:\d+$/, '').toLowerCase();
+  const host = String(req.headers.host || req.headers[':authority'] || '').replace(/:\d+$/, '').toLowerCase();
   if (!host || host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') return null;
   const targetHost = String(host || httpsConfig.publicHost || '').replace(/:\d+$/, '');
   const port = Number(httpsConfig.port) || 8788;

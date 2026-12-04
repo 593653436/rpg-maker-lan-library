@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { once } from 'node:events';
 import { applyKrkrCompat } from './krkr-compat.mjs';
 
@@ -11,6 +12,18 @@ import { applyKrkrCompat } from './krkr-compat.mjs';
 export const KRKR_ENGINE = 'krkr2';
 export const KRKR_RUNTIME = 'kirikiroid2-web';
 const archiveCache = new Map();
+const pendingBuilds = new Map();
+const SMB_HWM = 256 * 1024;
+const HAS_NATIVE_CRC32 = typeof zlib.crc32 === 'function';
+const CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
 
 function isRegularFile(entry) {
   return entry.isFile() && !entry.isSymbolicLink();
@@ -66,43 +79,48 @@ function u64(buffer, offset, value) { buffer.writeBigUInt64LE(BigInt(value), off
 
 async function fileCrc32(file) {
   const handle = await fsp.open(file, 'r');
-  let crc = 0xffffffff;
+  let crc = HAS_NATIVE_CRC32 ? 0 : 0xffffffff;
   try {
     const buffer = Buffer.allocUnsafe(1024 * 1024);
     let bytesRead;
     do {
       ({ bytesRead } = await handle.read(buffer, 0, buffer.length, null));
-      for (let i = 0; i < bytesRead; i++) {
-        crc ^= buffer[i];
-        for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
-      }
+      if (bytesRead <= 0) break;
+      const slice = bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead);
+      if (HAS_NATIVE_CRC32) crc = zlib.crc32(slice, crc);
+      else crc = crc32Update(crc, slice);
     } while (bytesRead > 0);
   } finally {
     await handle.close();
   }
-  return (crc ^ 0xffffffff) >>> 0;
+  return HAS_NATIVE_CRC32 ? (crc >>> 0) : ((crc ^ 0xffffffff) >>> 0);
 }
 
-function crc32Update(crc,buffer) {
-  for(const value of buffer){
-    crc^=value;
-    for(let bit=0;bit<8;bit++)crc=(crc>>>1)^(0xedb88320&-(crc&1));
+function crc32Update(crc, buffer) {
+  for (let i = 0; i < buffer.length; i++) {
+    crc = CRC32_TABLE[(crc ^ buffer[i]) & 0xff] ^ (crc >>> 8);
   }
-  return crc;
+  return crc >>> 0;
 }
 
 function crc32Buffer(buffer) {
-  return (crc32Update(0xffffffff,buffer)^0xffffffff)>>>0;
+  if (HAS_NATIVE_CRC32) return zlib.crc32(buffer) >>> 0;
+  return (crc32Update(0xffffffff, buffer) ^ 0xffffffff) >>> 0;
 }
 
 async function virtualFileCrc32(file){
-  let crc=0xffffffff;
+  let crc = HAS_NATIVE_CRC32 ? 0 : 0xffffffff;
   for(const part of file.virtualParts){
-    if(part.buffer){crc=crc32Update(crc,part.buffer);continue}
-    const stream=fs.createReadStream(file.source,{start:part.sourceStart,end:part.sourceStart+(part.end-part.start)});
-    for await(const chunk of stream)crc=crc32Update(crc,chunk);
+    if(part.buffer){
+      crc = HAS_NATIVE_CRC32 ? zlib.crc32(part.buffer, crc) : crc32Update(crc, part.buffer);
+      continue;
+    }
+    const stream=fs.createReadStream(file.source,{start:part.sourceStart,end:part.sourceStart+(part.end-part.start),highWaterMark:SMB_HWM});
+    for await(const chunk of stream){
+      crc = HAS_NATIVE_CRC32 ? zlib.crc32(chunk, crc) : crc32Update(crc, chunk);
+    }
   }
-  return (crc^0xffffffff)>>>0;
+  return HAS_NATIVE_CRC32 ? (crc >>> 0) : ((crc ^ 0xffffffff) >>> 0);
 }
 
 function localHeader(entry) {
@@ -170,9 +188,8 @@ async function buildArchive(source, apply) {
   u16(eocd, 10, files.length);
   u32(eocd, 12, central.length);
   u32(eocd, 16, centralOffset);
-  u16(eocd, 20, 0);
+  u16(eocd, 20, 0);   // comment length（2 字节），EOCD 固定 22 字节
   return {
-    id,
     source,
     files,
     central,
@@ -185,11 +202,21 @@ async function buildArchive(source, apply) {
 
 export async function getKrkrArchive(source, id, apply) {
   const key = String(id);
+  const resolvedSource = path.resolve(source);
   const existing = archiveCache.get(key);
-  if (existing && path.resolve(existing.source) === path.resolve(source)) return existing;
-  const archive = await buildArchive(source, apply);
-  archiveCache.set(key, archive);
-  return archive;
+  if (existing && path.resolve(existing.source) === resolvedSource) return existing;
+  const inflightKey = `${key}|${resolvedSource}|${Boolean(apply)}`;
+  let pending = pendingBuilds.get(inflightKey);
+  if (!pending) {
+    pending = buildArchive(source, apply).then((archive) => {
+      archiveCache.set(key, archive);
+      return archive;
+    }).finally(() => {
+      pendingBuilds.delete(inflightKey);
+    });
+    pendingBuilds.set(inflightKey, pending);
+  }
+  return pending;
 }
 
 export function clearKrkrArchive(id) {
@@ -228,11 +255,11 @@ async function writeFileSlice(res, file, start, end) {
     for(const part of file.virtualParts){
       const from=Math.max(start,part.start),to=Math.min(end,part.end);if(from>to)continue;
       if(part.buffer)await writeChunk(res,part.buffer.subarray(from-part.start,to-part.start+1));
-      else{const stream=fs.createReadStream(file.source,{start:part.sourceStart+(from-part.start),end:part.sourceStart+(to-part.start)});try{for await(const chunk of stream)await writeChunk(res,chunk)}finally{stream.destroy()}}
+      else{const stream=fs.createReadStream(file.source,{start:part.sourceStart+(from-part.start),end:part.sourceStart+(to-part.start),highWaterMark:SMB_HWM});try{for await(const chunk of stream)await writeChunk(res,chunk)}finally{stream.destroy()}}
     }
     return;
   }
-  const stream = fs.createReadStream(file.source, { start, end });
+  const stream = fs.createReadStream(file.source, { start, end, highWaterMark: SMB_HWM });
   try {
     for await (const chunk of stream) await writeChunk(res, chunk);
   } finally {
