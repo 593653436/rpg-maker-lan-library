@@ -1,4 +1,3 @@
-// 实验性（Experimental）：Godot Web 导出通道，接口与行为可能在后续版本调整。
 // mist: Godot Web 导出游戏通道（内容指纹：index.wasm + index.pck 同时存在即识别）。
 // 职责：
 //   1) 静态分发 index.html/js/wasm/pck/audio worklets —— serveFile 自带 Range(206，大 pck 必需) 与下载跟踪；
@@ -31,6 +30,7 @@ const RUNTIME_HEADERS = {
 
 const NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
+const WATCHDOG_HTML = '<' + 'script>' + "(function(){var t0=Date.now();var iv=setInterval(function(){try{var c=document.getElementById(\"canvas\"),st=document.getElementById(\"status\");var started=(c&&c.width>300)||(st&&(st.style.display===\"none\"||!st.offsetParent));if(started){clearInterval(iv);return}if(Date.now()-t0>45000){clearInterval(iv);var bar=document.createElement(\"div\");bar.style.cssText=\"position:fixed;left:0;right:0;bottom:0;z-index:99999;background:#2a1a1a;color:#ffd7a0;font:14px/1.6 system-ui,sans-serif;padding:10px 14px;text-align:center;border-top:1px solid #6b4a2a\";bar.appendChild(document.createTextNode(\"久等不进游戏？部分手机浏览器内存不足，建议换 Firefox 打开，或用电脑浏览器游玩。 \"));var a=document.createElement(\"a\");a.href=\"/\";a.textContent=\"返回游戏柜\";a.style.color=\"#e8b34b\";bar.appendChild(a);document.body.appendChild(bar)}}catch(e){}},3000)})();" + '<' + '/script>';
 function rewriteIndex(gameId, html) {
   let out = html;
   // 存档接口从绝对路径改为相对路径（配合注入的 <base> 指向 /games/<id>/）
@@ -41,6 +41,7 @@ function rewriteIndex(gameId, html) {
   // 引擎就绪后向父页发 mist-game-ready（柜子据此隐藏加载遮罩）
   const ready = `<script>(function(){var n=0,t=setInterval(function(){try{var st=document.getElementById('status'),c=document.getElementById('canvas');var stGone=st&&(st.style.display==='none'||st.hidden||!st.offsetParent);if(stGone||(c&&c.width>0)){clearInterval(t);try{parent.postMessage({type:'mist-game-ready'},'*')}catch(e){}}}catch(e){if(++n>240)clearInterval(t)}},500)})();</script>`;
   out = out.includes('</head>') ? out.replace('</head>', ready + '</head>') : ready + out;
+  out = out.includes('</body>') ? out.replace('</body>', WATCHDOG_HTML + '</body>') : out + WATCHDOG_HTML;
   return out;
 }
 
@@ -121,4 +122,3 @@ export function godotWebHttpsRedirect({ req, url, httpsConfig }) {
   const origin = 'https://' + targetHost + (port === 443 ? '' : ':' + port);
   return origin + url.pathname + url.search;
 }
-

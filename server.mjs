@@ -5,28 +5,30 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { drillGfttBufferCompat, drillGfttLoaderCompat, drillGfttIndexCompat, HIROKA_PLUGIN_DIR, hirokaIndexCompat, hirokaMainCompat, hirokaManagerCompat, hirokaPluginCompat } from './rpg-compat.mjs';
 import { commonSaveBrowserCompat, tsCommonSaveBrowserCompat } from './common-save-compat.mjs';
 import { scenarioDecodeBrowserCompat, replayModeBrowserCompat, scenarioTextBridge } from './scenario-compat.mjs';
+import { galleryUnlockBrowserCompat, subFolderPictureBrowserCompat, UNLOCK_FILE_NAMES } from './gallery-unlock-compat.mjs';
+import { chimakiLangFsCompat } from './chimaki-lang-compat.mjs';
 import { clearKrkrArchive, detectKrkrProject, serveKrkrArchive } from './krkr-adapter.mjs';
 import { buildKrkrHttpsRedirect } from './krkr-security.mjs';
 import { COMPAT_SIGNATURES } from './compat-signatures.mjs';
 import { downscalePng, encryptRpgPng, pngDimensions, atlasScaleFor, scaleAtlasText } from './texture-compat.mjs';
-import zlib from 'node:zlib';
 import { transcodeOggToM4a, transcodeOggBufferToM4a, oggRelToCacheRel } from './m4a-bridge.mjs';
 import { decryptLegacyMv, encryptLegacyMv, loadEncryptionKey } from './mv-audio-crypto.mjs';
 import { serializeSaveWrite, atomicWriteSave } from './save-write.mjs';
 import { fixJsScript76Set } from './js-script-fix.mjs';
-import { galleryUnlockBrowserCompat, subFolderPictureBrowserCompat, UNLOCK_FILE_NAMES } from './gallery-unlock-compat.mjs';
-import { chimakiLangFsCompat } from './chimaki-lang-compat.mjs';
 import { fixPicturePointColor } from './picture-point-color-compat.mjs';
 import { isMobileUserAgent, windowLayerDirectCompat, windowLayerDirectFlag } from './mv-window-layer-compat.mjs';
 import { mtoolTranslatorFastCompat } from './mtool-translator-fast.mjs';
 import { stripPirateMarkerCode } from './pirate-marker-strip.mjs';
+import { transcodePngToWebp } from './img-webp-compat.mjs';
 import { isGodotWeb, serveGodotWeb, godotWebHttpsRedirect } from './godot-web-compat.mjs';
+import { isGameCreatorWeb, gcSaveBridgeScript, serveGameCreatorSave } from './gamecreator-compat.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_FILE = process.env.RPG_CONFIG ? path.resolve(process.env.RPG_CONFIG) : path.join(ROOT, 'config.json');
@@ -95,6 +97,17 @@ const RGSS3_SAVE_NAME = /^(?:Save\d{2,3}|QuickSave|PublicData|WindowSize)$/;
 const RPG_HEADER = Buffer.from('5250474d560000000003010000000000','hex');
 const PNG_HEADER = Buffer.from('89504e470d0a1a0a0000000d49484452','hex');
 const COVER_DIRS = ['icon','img/titles1','img/titles2','img/system','img/pictures'];
+// mist: 移动端 WebGL MAX_TEXTURE_SIZE 上限（Adreno/Mali 常见 4096），超出即静默黑屏；
+// 服务端对超限图片解密→降采样→重加密返回。可用 config.maxTextureSize 覆盖（测试用小值验证管线）。
+const MAX_TEXTURE_SIZE_CONFIG = Number(config.maxTextureSize || 0) || 0;
+function textureMaxForRequest(req){
+  if(MAX_TEXTURE_SIZE_CONFIG>0)return MAX_TEXTURE_SIZE_CONFIG;
+  const m=/mistmts=(\d+)/.exec(req.headers.cookie||'');const client=m?Number(m[1]):0;
+  if(client>0)return client;
+  const ua=req.headers['user-agent']||'';
+  if(/Android|iPhone|iPad|iPod|Mobile/i.test(ua))return 4096;
+  return 16384;
+}
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif|rpgmvp|png_)$/i;
 const AUTH_COOKIE='mist_session',AUTH_TTL=7*24*60*60,AUTH_ENABLED=Boolean(config.auth?.sessionSecret&&config.auth?.adminPasswordHash);
 const PUBLIC_PATHS=new Set(['/login.html','/login.css','/login.js','/config.js']);
@@ -107,8 +120,46 @@ const MIME = {
   '.webm':'video/webm','.mp4':'video/mp4','.wasm':'application/wasm','.zip':'application/octet-stream','.xp3':'application/octet-stream','.efkefc':'application/octet-stream','.rpgmvp':'application/octet-stream',
   '.rpgmvo':'application/octet-stream','.rpgmvm':'application/octet-stream'
 };
+// mist: RPG Maker MV 的 AudioManager.audioFileExt 在移动端（isMobileDevice）一律返回 '.m4a'；
+// 仅打包 .ogg 的游戏在手机（iOS/安卓）上全部音频 404 → 静音。这里在服务端把 .ogg 按需转码
+// 为 AAC(.m4a) 缓存到本地（不改 NAS 原文件），供手机请求命中。桌面仍走 .ogg，行为不变。
+const M4A_CACHE_DIR = path.join(DATA_DIR, 'audio-m4a');
+const IMG_WEBP_CACHE_DIR = path.join(DATA_DIR, 'img-webp');
+const IMAGE_WEBP = config.imageWebp || null;
+function imageWebpFor(gameId) {
+  const c = IMAGE_WEBP; if (!c || !c.enabled) return null;
+  const ids = c.gameIds; if (Array.isArray(ids) && ids.length && !ids.includes(gameId)) return null;
+  return { maxWidth: Number(c.maxWidth) || 1280, quality: Number(c.quality) || 82, minBytes: Number(c.minBytes) || 180000 };
+}
+let imageWebpQueue = Promise.resolve();
+async function webpVariant(gameId, sub, png, cfg) {
+  let rel = sub; while (rel.startsWith('/')) rel = rel.slice(1);
+  if (rel.endsWith('.png_')) rel = rel.slice(0, -5); else if (rel.endsWith('.png')) rel = rel.slice(0, -4);
+  if (!rel || rel.includes('..')) return null;
+  const outFile = path.join(IMG_WEBP_CACHE_DIR, gameId, rel + '.webp');
+  const hit = await fsp.readFile(outFile).catch(() => null);
+  if (hit && hit.length) return hit;
+  const task = imageWebpQueue.then(async () => {
+    const again = await fsp.readFile(outFile).catch(() => null);
+    if (again && again.length) return again;
+    return await transcodePngToWebp(png, outFile, { ffmpeg: FFMPEG_BIN, maxWidth: cfg.maxWidth, quality: cfg.quality });
+  });
+  imageWebpQueue = task.then(() => {}, () => {});
+  try { return await task; } catch (e) { console.error('[webp] 转码失败', e.message); return null; }
+}
+async function finalizeHirokaImage(req, payload, sub, gameId) {
+  try {
+    const cfg = imageWebpFor(gameId);
+    if (!cfg || req.method === 'HEAD' || payload.type !== 'image/png' || payload.data.length < cfg.minBytes) return payload;
+    const wp = await webpVariant(gameId, sub, payload.data, cfg);
+    if (wp && wp.length && wp.length < payload.data.length) return { type: 'image/webp', data: wp };
+  } catch (e) { console.error('[webp] 处理失败', e.message); }
+  return payload;
+}
+const FFMPEG_BIN = process.env.FFMPEG_PATH || config.ffmpegPath || 'ffmpeg';
+let m4aTranscodeQueue = Promise.resolve();
 
-await Promise.all([fsp.mkdir(DATA_DIR,{recursive:true}),fsp.mkdir(MANAGED_COVER_DIR,{recursive:true})]);
+await Promise.all([fsp.mkdir(DATA_DIR,{recursive:true}),fsp.mkdir(MANAGED_COVER_DIR,{recursive:true}),fsp.mkdir(M4A_CACHE_DIR,{recursive:true})]);
 let games = await loadJson(GAMES_FILE, []);
 let users = await loadJson(USERS_FILE, {version:1,accounts:[]});
 let ratings = await loadJson(RATINGS_FILE, {version:1,games:{},legacyRatingsMigrated:false});
@@ -250,6 +301,7 @@ async function serveSave(req,res,user,gameRoot,gameId,saveName) {
   if(req.method==='HEAD')return res.end();
   const stream=fs.createReadStream(file);stream.on('error',error=>{if(!res.destroyed)res.destroy(error)});stream.pipe(res);
 }
+// mist: 存档写入串行化 + 原子替换见 save-write.mjs（并发写同文件时 rename 覆盖会 EPERM）。
 async function writeSave(req,res,user,gameRoot,gameId,saveName) {
   if(!canWriteGameSaves(user))return json(res,403,{error:'游客只能读取 NAS 存档，请注册并登录后保存独立进度',code:'SAVE_REGISTRATION_REQUIRED'});
   const data=await readRawBody(req); if(!data.length)throw Object.assign(new Error('存档内容为空'),{status:400});
@@ -328,7 +380,8 @@ function translationBridge(gameId) {
 }
 function mvSaveBridge(gameId) {
   const base=`/api/game-saves/${gameId}`;
-  return `(() => {\n  const base=${JSON.stringify(base)};let installed=false,canSave=true,names=new Set(),aliases=new Map();const cache=new Map();\n  const notifyReadonly=()=>{try{window.parent&&window.parent.postMessage({type:'mist-save-registration-required'},'*')}catch{}};\n  const request=(url,options)=>{const x=new XMLHttpRequest();x.open(options?.method||'GET',url,false);if(options?.body!==undefined)x.setRequestHeader('Content-Type','text/plain;charset=UTF-8');x.send(options?.body);if(x.status>=400)throw new Error(x.responseText||('HTTP '+x.status));return x};\n  try{const d=JSON.parse(request(base).responseText),canonical=x=>String(x).toLowerCase()==='anothernewgame'?'anotherNewGame':x;canSave=d.canSave!==false;for(const s of d.saves){const n=canonical(s.name);names.add(n.toLowerCase());aliases.set(n.toLowerCase(),n)}}catch(e){console.error('[雾灯存档 MV]',e)}\n  const resolve=key=>{const k=String(key).toLowerCase();return names.has(k)?(aliases.get(k)||key):null};\n  const name=id=>{if(typeof id==='string'&&!/^-?\d+$/.test(id))return id==='Torigoya Achievement2'?'achievements':id;const n=Number(id);return n===-1001?'anotherNewGame':n<0?'config':n===0?'global':'file'+n};const maskCommonMeta=json=>{try{if(typeof json!=='string'||!json)return json;const data=JSON.parse(json),vars=data&&data.gameVariables;if(!vars||typeof vars['50']!=='string')return json;const f=vars['50'].split(',');let looksLikeSlots=false;for(let s2=0;s2<20;s2++){const i=s2*6;if(i+1>=f.length)break;const nm=f[i];if(nm===undefined||nm===''||nm==='---')continue;const p2=f[i+1];if(typeof p2==='string'&&p2.length===8&&p2[2]===':'&&p2[5]===':'){looksLikeSlots=true;break}}if(!looksLikeSlots)return json;let dirty=false;for(let slot=1;slot<=20;slot++){const i=(slot-1)*6;if(i+5>=f.length)break;const nm=f[i];if(nm===undefined||nm===''||nm==='---')continue;if(!names.has('file'+slot)&&!aliases.has('file'+slot)){f[i]='---';f[i+1]='---';f[i+2]='---';f[i+3]='---';f[i+4]='---';f[i+5]='';dirty=true}}if(dirty){vars['50']=f.join(',');return JSON.stringify(data)}}catch(e){console.warn('[雾灯存档 MV] common 元数据修正跳过',e)}return json};\n  function install(){if(typeof StorageManager==='undefined')return;installed=true;\n    StorageManager.save=function(id,json){if(!canSave){notifyReadonly();throw new Error('游客只能读取 NAS 存档，请注册后保存独立进度')}const key=name(id),alias=resolve(key)||key;request(base+'/'+alias,{method:'PUT',body:LZString.compressToBase64(json)});names.add(key.toLowerCase());aliases.set(key.toLowerCase(),alias);cache.set(key,json)};\n    StorageManager.load=function(id){const key=name(id),alias=resolve(key);if(alias===null)return null;if(cache.has(key))return cache.get(key);const text=request(base+'/'+alias).responseText;let json=null;if(typeof text==='string'&&text.indexOf('@@__FMOO_PROSAVE__@@')===0){try{const x=new XMLHttpRequest();x.open('POST','/api/mv-prosave-unwrap',false);x.setRequestHeader('Content-Type','text/plain;charset=UTF-8');x.send(text);if(x.status>=400)throw new Error(x.responseText||('HTTP '+x.status));json=x.responseText}catch(e){console.error('[雾灯存档] ProSave 解包失败',e);return null}}else{json=LZString.decompressFromBase64(text)}json=(key==='common')?maskCommonMeta(json):json;cache.set(key,json);return json};\n    StorageManager.exists=function(id){return resolve(name(id))!==null};\n    StorageManager.remove=function(id){if(!canSave){notifyReadonly();throw new Error('游客不能删除 NAS 存档，请注册后管理独立进度')}const key=name(id),alias=resolve(key);if(alias===null)return;request(base+'/'+alias,{method:'DELETE'});names.delete(key.toLowerCase());aliases.delete(key.toLowerCase());cache.delete(key)};\n    StorageManager.loadCommonSave=function(isBackup){if(isBackup)return null;if(!names.has('common'))return null;if(cache.has('common'))return cache.get('common');const json=maskCommonMeta(LZString.decompressFromBase64(request(base+'/common').responseText));cache.set('common',json);return json};\n    StorageManager.saveCommonSave=function(json){if(!canSave){notifyReadonly();throw new Error('游客只能读取 NAS 回想解锁，请注册后保存独立进度')}request(base+'/common',{method:'PUT',body:LZString.compressToBase64(json)});names.add('common');cache.set('common',json)};\n    StorageManager.existsCommonSave=function(isBackup){if(isBackup)return false;return names.has('common')};\n    StorageManager.removeCommonSave=function(isBackup){if(isBackup)return;if(!canSave){notifyReadonly();throw new Error('游客不能删除 NAS 回想解锁')}request(base+'/common',{method:'DELETE'});names.delete('common');cache.delete('common')};
+  return `(() => {\n  const base=${JSON.stringify(base)};let installed=false,canSave=true,names=new Set(),aliases=new Map();const cache=new Map();\n  const notifyReadonly=()=>{try{window.parent&&window.parent.postMessage({type:'mist-save-registration-required'},'*')}catch{}};\n  const request=(url,options)=>{const x=new XMLHttpRequest();x.open(options?.method||'GET',url,false);if(options?.body!==undefined)x.setRequestHeader('Content-Type','text/plain;charset=UTF-8');x.send(options?.body);if(x.status>=400)throw new Error(x.responseText||('HTTP '+x.status));return x};\n  try{const d=JSON.parse(request(base).responseText),canonical=x=>String(x).toLowerCase()==='anothernewgame'?'anotherNewGame':x;canSave=d.canSave!==false;for(const s of d.saves){const n=canonical(s.name);names.add(n.toLowerCase());aliases.set(n.toLowerCase(),n)}}catch(e){console.error('[雾灯存档 MV]',e)}\n  const resolve=key=>{const k=String(key).toLowerCase();return names.has(k)?(aliases.get(k)||key):null};\n  const name=id=>{if(typeof id==='string'&&!/^-?\d+$/.test(id))return id==='Torigoya Achievement2'?'achievements':id;const n=Number(id);return n===-1001?'anotherNewGame':n<0?'config':n===0?'global':'file'+n};\n  const maskCommonMeta=json=>{try{if(typeof json!=='string'||!json)return json;const data=JSON.parse(json),vars=data&&data.gameVariables;if(!vars||typeof vars['50']!=='string')return json;const f=vars['50'].split(',');let looksLikeSlots=false;for(let s2=0;s2<20;s2++){const i=s2*6;if(i+1>=f.length)break;const nm=f[i];if(nm===undefined||nm===''||nm==='---')continue;const p2=f[i+1];if(typeof p2==='string'&&p2.length===8&&p2[2]===':'&&p2[5]===':'){looksLikeSlots=true;break}}if(!looksLikeSlots)return json;let dirty=false;for(let slot=1;slot<=20;slot++){const i=(slot-1)*6;if(i+5>=f.length)break;const nm=f[i];if(nm===undefined||nm===''||nm==='---')continue;if(!names.has('file'+slot)&&!aliases.has('file'+slot)){f[i]='---';f[i+1]='---';f[i+2]='---';f[i+3]='---';f[i+4]='---';f[i+5]='';dirty=true}}if(dirty){vars['50']=f.join(',');return JSON.stringify(data)}}catch(e){console.warn('[雾灯存档 MV] common 元数据修正跳过',e)}return json};
+    function install(){if(typeof StorageManager==='undefined')return;installed=true;\n    StorageManager.save=function(id,json){if(!canSave){notifyReadonly();throw new Error('游客只能读取 NAS 存档，请注册后保存独立进度')}const key=name(id),alias=resolve(key)||key;request(base+'/'+alias,{method:'PUT',body:LZString.compressToBase64(json)});names.add(key.toLowerCase());aliases.set(key.toLowerCase(),alias);cache.set(key,json)};\n    StorageManager.load=function(id){const key=name(id),alias=resolve(key);if(alias===null)return null;if(cache.has(key))return cache.get(key);const text=request(base+'/'+alias).responseText;let json=null;if(typeof text==='string'&&text.indexOf('@@__FMOO_PROSAVE__@@')===0){try{const x=new XMLHttpRequest();x.open('POST','/api/mv-prosave-unwrap',false);x.setRequestHeader('Content-Type','text/plain;charset=UTF-8');x.send(text);if(x.status>=400)throw new Error(x.responseText||('HTTP '+x.status));json=x.responseText}catch(e){console.error('[雾灯存档] ProSave 解包失败',e);return null}}else{json=LZString.decompressFromBase64(text)}json=(key==='common')?maskCommonMeta(json):json;cache.set(key,json);return json};\n    StorageManager.exists=function(id){return resolve(name(id))!==null};\n    StorageManager.remove=function(id){if(!canSave){notifyReadonly();throw new Error('游客不能删除 NAS 存档，请注册后管理独立进度')}const key=name(id),alias=resolve(key);if(alias===null)return;request(base+'/'+alias,{method:'DELETE'});names.delete(key.toLowerCase());aliases.delete(key.toLowerCase());cache.delete(key)};\n    StorageManager.loadCommonSave=function(isBackup){if(isBackup)return null;if(!names.has('common'))return null;if(cache.has('common'))return cache.get('common');const json=maskCommonMeta(LZString.decompressFromBase64(request(base+'/common').responseText));cache.set('common',json);return json};\n    StorageManager.saveCommonSave=function(json){if(!canSave){notifyReadonly();throw new Error('游客只能读取 NAS 回想解锁，请注册后保存独立进度')}request(base+'/common',{method:'PUT',body:LZString.compressToBase64(json)});names.add('common');cache.set('common',json)};\n    StorageManager.existsCommonSave=function(isBackup){if(isBackup)return false;return names.has('common')};\n    StorageManager.removeCommonSave=function(isBackup){if(isBackup)return;if(!canSave){notifyReadonly();throw new Error('游客不能删除 NAS 回想解锁')}request(base+'/common',{method:'DELETE'});names.delete('common');cache.delete('common')};
     // UTA_CommonSave webStorage 底层：浏览器恒走 HTTP 主数据；isBackup=true 恒空（无备份概念），
     // 防止 UTA load() 成功后 existsCommonSave(true)+removeCommonSave(true) 误删主数据。
     StorageManager.loadFromWebStorageCommonSave=function(isBackup){if(isBackup)return null;return StorageManager.loadCommonSave(false)};
@@ -415,7 +468,7 @@ async function serveGameIndex(res,gameRoot,gameId) {
   // 汉化组 HUIZHI 广告横幅（固定定位弹层 + 免费游戏每日更新 + 游戏更新/发布页外链按钮）：
   // 响应层剥除整块（BEGIN..END 注释标记），SMB 源文件零改动；无该标记的游戏输出不变。
   const stripped=html.replace(/<!--\s*HUIZHI\s+BEGIN[\s\S]*?HUIZHI\s+END\s*-->/g,'');
-  const meta=await saveMeta(gameRoot),tags=[...((await fsp.stat(path.join(DATA_DIR,'mist-media',gameId,'title_fire.mp4')).catch(()=>null))?.isFile()?[mistTitleVideoTag(gameId)]:[]),`<meta name="mist-cache" content="no-store"><script>try{var _c=document.createElement('canvas'),_g=_c.getContext('webgl')||_c.getContext('experimental-webgl');if(_g){var _m=_g.getParameter(_g.MAX_TEXTURE_SIZE);if(_m>0)document.cookie='mistmts='+_m+';path=/;max-age=31536000';var _l=_g.getExtension('WEBGL_lose_context');if(_l)_l.loseContext()}}catch(e){}</script><script src="/diagnostics-recorder.js" data-mist-scope="game" data-game-id="${gameId}"></script><script src="/startup-diagnostics/${gameId}.js"></script><script src="/${meta.engine==='mv'?'mv-save-bridge':'save-bridge'}/${gameId}.js"></script>`,...(meta.engine==='mv'?[`<script src="/scenario-text-bridge/${gameId}.js"></script>`]:[])];
+  const meta=await saveMeta(gameRoot),tags=[...((await fsp.stat(path.join(DATA_DIR,'mist-media',gameId,'title_fire.mp4')).catch(()=>null))?.isFile()?[mistTitleVideoTag(gameId)]:[]),`<meta name="mist-cache" content="no-store"><script>try{var _c=document.createElement('canvas'),_g=_c.getContext('webgl')||_c.getContext('experimental-webgl');if(_g){var _m=_g.getParameter(_g.MAX_TEXTURE_SIZE);if(_m>0)document.cookie='mistmts='+_m+';path=/;max-age=31536000';var _l=_g.getExtension('WEBGL_lose_context');if(_l)_l.loseContext()}}catch(e){}</script><script src="/diagnostics-recorder.js" data-mist-scope="game" data-game-id="${gameId}"></script><script src="/startup-diagnostics/${gameId}.js"></script><script src="/${meta.engine==='mv'?'mv-save-bridge':'save-bridge'}/${gameId}.js"></script>`,...(meta.engine==='mv'?[`<script src="/scenario-text-bridge/${gameId}.js"></script>`]:[]),...(await isGameCreatorWeb(gameRoot)?[gcSaveBridgeScript(gameId)]:[]),'<script>(function(){var d=0;function g(){if(d)return;try{if(typeof SceneManager!=="undefined")return;d=1;parent.postMessage({type:"mist-game-ready",scene:"(web)"},"*")}catch(e){}}function w(){setTimeout(g,1500)}if(document.readyState==="complete")w();else addEventListener("load",w,{once:true})})();</script>'];
   if(game?.translation?.enabled)tags.push(`<script src="/translation-bridge/${gameId}.js"></script>`);
   // FOSSIL 主替代模式：核心脚本全部加载后 FOSSIL 的 fixes 会把 StorageManager.saveZip/loadZip/exists/remove
   // 覆盖为 localForage 版本（isLocalMode()=false → forage），导致 SMB 存档不可见。轮询守卫检测桥被覆盖
@@ -444,6 +497,16 @@ function passwordValid(password){const auth=authConfig(),actual=crypto.scryptSyn
 function accountPasswordValid(account,password){const actual=crypto.scryptSync(String(password||''),account.passwordSalt,64),expected=Buffer.from(account.passwordHash,'hex');return expected.length===actual.length&&crypto.timingSafeEqual(actual,expected)}
 function guestPasswordValid(password){const guest=settings.guestAccess,actual=crypto.scryptSync(String(password||''),guest.passwordSalt,64),expected=Buffer.from(guest.passwordHash,'hex');return expected.length===actual.length&&crypto.timingSafeEqual(actual,expected)}
 function usernameKey(value){return String(value||'').trim().toLocaleLowerCase('zh-CN')}
+
+/* ── 登录限流：frp TCP 转发下外部请求源地址都是 127.0.0.1，因此按「作用域+用户名」计数 ── */
+const LOGIN_FAIL_WINDOW=10*60*1000,LOGIN_FAIL_MAX=5,LOGIN_LOCK_BASE=5*60*1000,LOGIN_LOCK_MAX=30*60*1000,LOGIN_GLOBAL_MAX=60,LOGIN_GLOBAL_LOCK=30*1000;
+const loginGuard=new Map();let loginGlobalFails={count:0,first:0,lockUntil:0};
+function loginGuardKey(scope,value){return scope+':'+usernameKey(value)}
+function loginRetryAfter(key){const now=Date.now(),e=loginGuard.get(key);if(e&&e.lockUntil>now)return Math.ceil((e.lockUntil-now)/1000);if(loginGlobalFails.lockUntil>now)return Math.ceil((loginGlobalFails.lockUntil-now)/1000);return 0}
+function noteLoginFailure(key){const now=Date.now();let e=loginGuard.get(key);if(!e||now-e.first>LOGIN_FAIL_WINDOW)e={count:0,first:now,lockUntil:0,level:0};e.count++;if(e.count>=LOGIN_FAIL_MAX){const wait=Math.min(LOGIN_LOCK_BASE*Math.pow(2,e.level),LOGIN_LOCK_MAX);e.lockUntil=now+wait;e.level++;e.count=0;e.first=now}loginGuard.set(key,e);if(now-loginGlobalFails.first>60*1000){loginGlobalFails.count=0;loginGlobalFails.first=now}loginGlobalFails.count++;if(loginGlobalFails.count>=LOGIN_GLOBAL_MAX){loginGlobalFails.lockUntil=now+LOGIN_GLOBAL_LOCK;loginGlobalFails.count=0;loginGlobalFails.first=now}}
+function clearLoginFailures(key){loginGuard.delete(key)}
+function loginRateLimited(res,key){const wait=loginRetryAfter(key);if(!wait)return false;res.writeHead(429,{'Content-Type':'application/json; charset=utf-8','Retry-After':String(wait),'Cache-Control':'no-store'});res.end(JSON.stringify({error:`尝试次数过多，请 ${wait} 秒后再试`}));return true}
+setInterval(()=>{const now=Date.now();for(const [k,e] of loginGuard)if(e.lockUntil<now&&now-e.first>LOGIN_FAIL_WINDOW)loginGuard.delete(k)},10*60*1000).unref();
 function publicAccount(account){return{id:account.id,username:account.username,createdAt:account.createdAt}}
 function publicPendingAccount(account){return{id:account.id,username:account.username,createdAt:account.createdAt}}
 function ratingKey(user){return user.role==='admin'?'admin':user.role==='user'?user.id:null}
@@ -556,6 +619,11 @@ async function readTitle(root) {
     const html = await fsp.readFile(path.join(root,'index.html'),'utf8');
     return html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1]?.trim() || '';
   } catch { return ''; }
+}
+// mist: 社区汉化 JSON 常带 BOM 或整行 // 注释（面码BUTOA 风格）——严格 JSON.parse 会把有效翻译误判为无效。
+function parseTranslationJson(text) {
+  const kept=text.replace(/^\uFEFF/,'').split(/\r?\n/).filter(line=>{const t=line.trimStart();return !t.startsWith('//')&&!/^\/\*.*\*\/\s*$/.test(t)});
+  return JSON.parse(kept.join('\n'));
 }
 async function inspectTranslation(file,name) {
   const stat=await fsp.stat(file).catch(()=>null);if(!stat?.isFile()||stat.size>20*1024*1024)return null;
@@ -853,11 +921,6 @@ async function serveCsvAutoLoaderCompat(req,res,gameRoot,loadSession) {
   const output=`(() => {\n  const PLUGIN_NAME='CsvAutoLoader',files=${JSON.stringify(files)};\n  const loadAllCsvFiles=()=>{for(const fileName of files){try{const xhr=new XMLHttpRequest();xhr.open('GET','data/csvdata/'+encodeURIComponent(fileName),false);xhr.overrideMimeType('text/csv; charset=UTF-8');xhr.send();if(xhr.status>=400)throw new Error('HTTP '+xhr.status);const arrayName=fileName.replace(/\\.csv$/i,''),text=xhr.responseText.replace(/^\\uFEFF/,'').trim();window[arrayName]=text?text.split(/\\r?\\n/).map(line=>line.split(',')):[];}catch(error){console.error('CSV文件读取失败: '+fileName,error);window[fileName.replace(/\\.csv$/i,'')]=[];}}};\n  const original=DataManager.createGameObjects;DataManager.createGameObjects=function(){original.apply(this,arguments);loadAllCsvFiles()};\n  PluginManager.registerCommand(PLUGIN_NAME,'ReloadCsv',loadAllCsvFiles);window.__mistCsvAutoLoader={files,loadAllCsvFiles};\n})();\n`;
   return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession);
 }
-async function serveCommonSaveCompat(req,res,gameRoot,loadSession) {
-  const relative='/js/plugins/CommonSave.js',file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
-  const output=commonSaveBrowserCompat(source);
-  return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession);
-}
 async function serveMtoolFastCompat(req,res,gameRoot,loadSession) {
   // mist: mtool_translator 的数万键巨型正则让手机 WebView 首段翻译卡死数十秒~数分钟
   // (单次 replace 在 V8 解释器路径上逐位置×数万备选扫描)。手机 UA 追加覆写块换分桶匹配器，
@@ -867,19 +930,24 @@ async function serveMtoolFastCompat(req,res,gameRoot,loadSession) {
   if(output!==source)console.log('[雾灯兼容] mtool 快速匹配器已注入: mtool_translator.js');
   return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession);
 }
+async function serveCommonSaveCompat(req,res,gameRoot,loadSession) {
+  const relative='/js/plugins/CommonSave.js',file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
+  const output=commonSaveBrowserCompat(source);
+  return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession);
+}
 async function serveTSCommonSaveCompat(req,res,gameRoot,loadSession) {
   const relative='/js/plugins/TS_CommonSave.js',file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
   const output=tsCommonSaveBrowserCompat(source);
   return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession);
 }
-async function serveGalleryUnlockCompat(req,res,gameRoot,gameId,name,loadSession) {
-  const relative=`/js/plugins/${name}.js`,file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
-  const output=name==='SubFolderPicture'?subFolderPictureBrowserCompat(source,gameId):galleryUnlockBrowserCompat(source,gameId,name);
-  return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession);
-}
 async function serveScenarioPluginCompat(req,res,gameRoot,name,loadSession) {
   const relative=`/js/plugins/${name}.js`,file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
   const output=name==='TS_ReplayMode'?replayModeBrowserCompat(source):scenarioDecodeBrowserCompat(source);
+  return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession);
+}
+async function serveGalleryUnlockCompat(req,res,gameRoot,gameId,name,loadSession) {
+  const relative=`/js/plugins/${name}.js`,file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
+  const output=name==='SubFolderPicture'?subFolderPictureBrowserCompat(source,gameId):galleryUnlockBrowserCompat(source,gameId,name);
   return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession);
 }
 async function hirokaBrowserManifest(gameRoot){
@@ -918,103 +986,8 @@ async function serveMovieFPluginCompat(req,res,gameRoot,loadSession) {
   patched=patched.split(play).join(retry);
   return serveCompatBuffer(req,res,Buffer.from(patched),'text/javascript; charset=utf-8',relative,loadSession);
 }
-async function serveMoviePictureCompat(req,res,gameRoot,loadSession) {
-  const relative='/js/plugins/MoviePicture.js',file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
-  const signature=/Bitmap_Video\.prototype\.play\s*=\s*function/.test(source)&&/this\._video\.play\s*\(\s*\)/.test(source)&&/Bitmap_Video\.prototype\._createVideo\s*=\s*function/.test(source)&&/document\.createElement\s*\(\s*['"]video['"]\s*\)/.test(source)&&/this\._video\.autoplay\s*=\s*true/.test(source);
-  const outerPath=/Game_Screen\.prototype\.setVideoPictureName\s*=\s*function\s*\(\s*movieName\s*,\s*useAlpha\s*,\s*useOuter\s*\)\s*\{\s*this\._videoUseAlpha\s*=\s*useAlpha\s*;\s*if\s*\(\s*useOuter\s*&&\s*!movieName\.match\s*\(\s*\/\^\[A-Z\]:\/\s*\)\s*\)\s*\{\s*const\s+path\s*=\s*require\s*\(\s*['"]path['"]\s*\)\s*;\s*this\._videoPictureName\s*=\s*path\.join\s*\(\s*path\.dirname\s*\(\s*StorageManager\.localFileDirectoryPath\s*\(\s*\)\s*\)\s*,\s*movieName\s*\)\s*;\s*\}\s*else\s*\{\s*this\._videoPictureName\s*=\s*movieName\s*;\s*\}\s*\}/;
-  if(!signature)return serveCompatBuffer(req,res,Buffer.from(source),'text/javascript; charset=utf-8',relative,loadSession);
-  const browserOuter=`Game_Screen.prototype.setVideoPictureName = function(movieName, useAlpha, useOuter) {\n        this._videoUseAlpha = useAlpha;\n        // mist: browser URLs are already rooted at the served game, so do not resolve a NW.js save-directory path.\n        this._videoPictureName = movieName;\n    }`;
-  const browserVideoPath=`ImageManager.getVideoFilePath = function(filename) {\n        // mist: MP_SET_OUTER_MOVIE passes a complete game-relative media URL, unlike ordinary MoviePicture names.\n        if (/^(?:[A-Z]:|https?:\\/\\/|\\/)/i.test(filename)) return filename;\n        if (/\\.(?:webm|mp4)(?:[?#].*)?$/i.test(filename) && /[\\/]/.test(filename)) return filename.split('/').map(encodeURIComponent).join('/');\n        return this.getVideoFileFolder() + encodeURIComponent(filename) + this.getVideoFileExt();\n    };`;
-  let patched=outerPath.test(source)?source.replace(outerPath,browserOuter):source;
-  const videoPath=/ImageManager\.getVideoFilePath\s*=\s*function\s*\(\s*filename\s*\)\s*\{\s*if\s*\(\s*!filename\.match\s*\(\s*\/\^\[A-Z\]:\/\s*\)\s*\)\s*\{\s*return\s*this\.getVideoFileFolder\s*\(\s*\)\s*\+\s*encodeURIComponent\s*\(\s*filename\s*\)\s*\+\s*this\.getVideoFileExt\s*\(\s*\)\s*;\s*\}\s*else\s*\{\s*return\s+filename\s*;\s*\}\s*\}/;
-  patched=videoPath.test(patched)?patched.replace(videoPath,browserVideoPath):patched;
-  const compat=`\n;(() => {\n  if(globalThis.__mistMoviePictureMobileCompat)return;globalThis.__mistMoviePictureMobileCompat=true;\n  const pending=globalThis.__mistPendingMedia=new Set(),previousMuted=new WeakMap();\n  const surface=error=>{console.error('[雾灯 MoviePicture]',error);setTimeout(()=>{throw error},0)};\n  const remember=video=>{if(!pending.has(video))previousMuted.set(video,!!video.muted);pending.add(video);video.muted=true;video.defaultMuted=true};\n  const retryMuted=(video,error)=>{if(error?.name!=='NotAllowedError')return surface(error);remember(video);let retry;try{retry=video.play()}catch(next){if(next?.name!=='NotAllowedError')surface(next);return}retry?.catch?.(next=>{if(next?.name!=='NotAllowedError')surface(next)})};\n  const originalPlay=Bitmap_Video.prototype.play;Bitmap_Video.prototype.play=function(){const video=this._video;if(!video)return;let result;try{result=video.play()}catch(error){retryMuted(video,error);return}result?.catch?.(error=>retryMuted(video,error));return result};\n  const originalCreate=Bitmap_Video.prototype._createVideo;Bitmap_Video.prototype._createVideo=function(){const result=originalCreate.apply(this,arguments),video=this._video;if(video){video.playsInline=true;video.setAttribute?.('playsinline','');video.setAttribute?.('webkit-playsinline','');if(globalThis.matchMedia?.('(pointer: coarse)')?.matches)remember(video)}return result};\n  if(Bitmap_Video.prototype.destroy){const originalDestroy=Bitmap_Video.prototype.destroy;Bitmap_Video.prototype.destroy=function(){const video=this._video;if(video){pending.delete(video);previousMuted.delete(video)}return originalDestroy.apply(this,arguments)}}\n  globalThis.__mistUnlockMedia=()=>{for(const video of [...pending]){const restore=previousMuted.get(video)??false;video.muted=restore;video.defaultMuted=restore;let result;try{result=video.play()}catch(error){if(error?.name==='NotAllowedError'){video.muted=true;video.defaultMuted=true}else{pending.delete(video);previousMuted.delete(video);surface(error);continue}}result?.catch?.(error=>{if(error?.name==='NotAllowedError'){video.muted=true;video.defaultMuted=true}else{pending.delete(video);previousMuted.delete(video);surface(error)}});pending.delete(video);previousMuted.delete(video)}};\n  globalThis.addEventListener?.('pointerdown',globalThis.__mistUnlockMedia,{passive:true});globalThis.addEventListener?.('touchend',globalThis.__mistUnlockMedia,{passive:true});\n})();\n`;
-  const close=/\}\)\(\);\s*$/.exec(patched);if(!close)return serveCompatBuffer(req,res,Buffer.from(patched),'text/javascript; charset=utf-8',relative,loadSession);const output=patched.slice(0,close.index)+compat+patched.slice(close.index);
-  return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession)
-}
-function pluginLoaderCompat(){return `\n;(() => {if(typeof PluginManager==='undefined'||PluginManager.__mistPluginVersions)return;const versions={Movie:'movie-browser-1',MoviePicture:'mobile-media-5',Sakura_MapNameExtend:'mapname-1',SoR_DataNoteExtension_MZ:'sornote-1',CsvAutoLoader:'csv-loader-1',CommonSave:'common-save-1',TS_CommonSave:'tscommonsave-1',TS_ReplayMode:'replay-mode-4',TS_Decode:'scenario-decode-3',TitleExtra:'title-extra-1',CGGallery:'cggallery-1',EventGallery:'eventgallery-1',SubFolderPicture:'subfolder-picture-1',DRS_BoostEngine:'drs-boost-2',enc_lv2d:'enc-lv2d-2',villaA_AnimationTitleButtonFilter1:'villa-a-1',stwv_allDataFlag:'stwv-flag-1',FlowerCore:'flower-core-1',Wataridori_AddFileSystem:'wataridori-1',Torigoya_Achievement2:'torigoya-1',NekoGakuen_SteamworksAPI:'steamworks-3',Ramza_PreTitleSplash_MZ:'ramza-splash-1',Chimaki_Lang:'chimaki-lang-1',JsScript76Set:'jsscript76-1',JsScript64Set:'jsscript64-1',SRD_UltraBase:'pirate-strip-1',SaveSlotCustom:'saveslot-1',CGMZ_SplashScreen:'cyclone-steam-1',PicturePointColor:'ppc-1',mtool_translator:'mtool-fast-1'};if(typeof PluginManager.makeUrl==='function'){const originalMake=PluginManager.makeUrl;PluginManager.makeUrl=function(filename){const plain=String(filename),base=plain.endsWith('.js')?plain.slice(0,-3):plain,url=originalMake.call(this,filename),version=versions[base];return version?url.replace(/(js[/]plugins[/])([^?]*[.]js)/,'$1.mistv/'+version+'/$2'):url}}else if(typeof PluginManager.loadScript==='function'){const originalLoad=PluginManager.loadScript;PluginManager.loadScript=function(name){const plain=String(name),base=plain.endsWith('.js')?plain.slice(0,-3):plain,version=versions[base];return originalLoad.call(this,version?'.mistv/'+version+'/'+base+'.js':plain)}}PluginManager.__mistPluginVersions=true})();\n`}
-async function serveDrsBoostEngineCompat(req,res,gameRoot,gameId,loadSession,fileName='DRS_BoostEngine.js') {
-  const relative='/js/plugins/'+fileName,file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);
-  if(source===null)return text(res,404,'文件不存在');
-  const signature=/require\s*\(\s*["']fs["']\s*\)/.test(source)&&/require\s*\(\s*["']path["']\s*\)/.test(source)&&/[A-Za-z0-9]+_MainWindow.html/.test(source)&&/nw\.Window\.open/.test(source)&&/SceneManager\.update/.test(source);
-  const imports=/const\s+e=require\s*\(\s*["']fs["']\s*\)\s*,\s*n=require\s*\(\s*["']path["']\s*\)\s*;/;
-  const replacement='const e={writeFileSync(){},unlinkSync(){}},n={join:(...parts)=>parts.join("/")},process={cwd:()=>""},nw={Window:{open(){},get(){return {window:globalThis}}}};\n/* mist: browser-safe DRS_BoostEngine; keeps Alt+number speed controls and disables only the NW.js settings window */';
-  const output=signature&&imports.test(source)?source.replace(imports,replacement):source;
-  return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession);
-}
-async function serveDevExtractorCompat(req,res,gameRoot,loadSession) {
-  const file=path.join(gameRoot,'js','plugins','DRS_AllDataExtractor.js'),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
-  const isExtractor=/require\s*\(\s*["']fs["']\s*\)/.test(source)&&/require\s*\(\s*["']path["']\s*\)/.test(source)&&/data_output/.test(source)&&/writeFileSync/.test(source),output=Buffer.from(isExtractor?'/* disabled: test-play data extractor */\n':source),tracker=trackLoadStream(req,res,loadSession,'/js/plugins/DRS_AllDataExtractor.js',output.length);res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});tracker.chunk(output.length);res.end(output);
-}
-function legacyStringPolyfillCompat() {
-  // mist: 终末的死斗场 (cdd9510d) JsScript75Set(粒子) hook 了 DataManager.loadDataFile：
-  // `if(src.contains('Test_TrpParticles'))` —— String.prototype.contains 是 Firefox 旧别名，
-  // Chromium 从未支持 → 首个 loadDataFile 调用即 TypeError → loadDatabase 中断 → 数据库全空、
-  // 卡 Scene_Boot。补上别名（= includes），对其它游戏无副作用。
-  return `\n;(() => {\n  if(typeof String!=='undefined'&&!String.prototype.contains){String.prototype.contains=String.prototype.includes}\n})();\n`;
-}
-
-function cgRoomSwitchFix(){return `\n;(() => {\n  if(globalThis.__mistCgRoomFix)return;globalThis.__mistCgRoomFix=true;globalThis.__mistCgRoomFixCount=0;\n  const apply=()=>{try{if(typeof $gameMap==='undefined'||typeof $gameSwitches==='undefined'||!$gameMap||!$gameSwitches)return;if($gameMap.mapId()===3&&$gameSwitches.value(318)&&!$gameSwitches.value(316)){$gameSwitches.setValue(316,true);globalThis.__mistCgRoomFixCount++;console.info('[雾灯] CG屋修复：已补齐开关316')}}catch(e){}};\n  setInterval(apply,600);setTimeout(apply,50);\n})();\n`}
-
-const pirateStripCache=new Map();
-
-async function servePluginMarkerStripCompat(req,res,gameRoot,sub,loadSession){
-  const file=safeJoin(gameRoot,sub);if(!file)return null;
-  const stat=await fsp.stat(file).catch(()=>null);if(!stat?.isFile()||stat.size>4*1024*1024)return null;
-  const key=file+'|'+stat.mtimeMs+'|'+stat.size;let entry=pirateStripCache.get(key);
-  if(entry===undefined){
-    const source=await fsp.readFile(file,'utf8').catch(()=>null),stripped=source===null?null:stripPirateMarkerCode(source);
-    entry=stripped===null?null:Buffer.from(stripped,'utf8');
-    if(entry!==null)console.log('[雾灯插件净化] 已剥离盗版注入标记:',sub);
-    if(pirateStripCache.size>800)pirateStripCache.clear();
-    pirateStripCache.set(key,entry);
-  }
-  if(entry===null)return null;
-  return serveCompatBuffer(req,res,entry,'text/javascript; charset=utf-8',sub,loadSession);
-}
-
-function parseTranslationJson(text) {
-  const kept=text.replace(/^\uFEFF/,'').split(/\r?\n/).filter(line=>{const t=line.trimStart();return !t.startsWith('//')&&!/^\/\*.*\*\/\s*$/.test(t)});
-  return JSON.parse(kept.join('\n'));
-}
-
-function knsRejectStopGuard(source) {
-  // mist: MZ 1.5+ 核心把「未处理的 Promise 拒绝」当致命错误：onReject → onError → stop() 停主循环 + 全屏报错。
-  // 浏览器平台上，平台型异步失败（存档桥 4xx、弱网、游客只读）会被升级成“启动闪屏冻结黑屏”
-  // （愛と平和の魔法少女ローゼリーフ 案例：knsGlobalInfo 写档被 400 拒 → 游戏停在启动闪屏）。
-  // 仅拦截存档桥标记（.__mistBridge）的拒绝：console.warn、不中止游戏；游戏自身未处理拒绝维持原行为。
-  // 桌面 NW.js 不受影响（加载 NAS 原文，不经此路由注入）。
-  if (!/SceneManager\.onReject\s*=\s*function/.test(source)) return '';
-  if (!source.includes('event.message = event.reason')) return '';
-  if (!/SceneManager\.onError\s*=\s*function[\s\S]{0,600}?this\.stop\(\)/.test(source)) return '';
-  return `\n;(() => { if(!globalThis.SceneManager || SceneManager.__mistRejectGuard) return; SceneManager.__mistRejectGuard = true;\n  const origReject = SceneManager.onReject;\n  SceneManager.onReject = function(event) { try { const r = event && event.reason; if (r && r.__mistBridge) { console.warn('[雾灯兼容] 已拦截存档桥 Promise 拒绝（浏览器平台不中止游戏）:', r && r.message); return; } } catch (e) {} try { origReject.call(this, event); } catch (e) {} };\n})();\n`;
-}
-
-function mzLocalFileWebNoopCompat(source) {
-  const re=/(StorageManager\.saveToLocalFile = function\(saveName, zip\) \{)(\r?\n)(    const dirPath = this\.fileDirectoryPath\(\);)/;
-  if(!re.test(source))return source;
-  return source.replace(re,(m,a,nl,b)=>a+nl+'    if (typeof require !== \"function\") { return Promise.resolve(); } // mist: 浏览器无本地文件系统，静默成功'+nl+b);
-}
-
-function audioNullSaveCompat(source) {
-  const playBgm=/(AudioManager\.playBgm = function\(bgm, pos\) \{)(\r?\n)(    if \(this\.isCurrentBgm\(bgm\)\) \{)/;
-  const playBgs=/(AudioManager\.playBgs = function\(bgs, pos\) \{)(\r?\n)(    if \(this\.isCurrentBgs\(bgs\)\) \{)/;
-  let output=source;
-  if(playBgm.test(output))output=output.replace(playBgm,(m,a,nl,b)=>a+nl+'    if (!bgm) { this.stopBgm(); this._currentBgm = null; return; } /* mist: null 存档安全 */'+nl+b);
-  if(playBgs.test(output))output=output.replace(playBgs,(m,a,nl,b)=>a+nl+'    if (!bgs) { this.stopBgs(); this._currentBgs = null; return; } /* mist: null 存档安全 */'+nl+b);
-  if(output!==source)console.log('[雾灯兼容] rpg_managers.js 音频 null 存档安全守卫已注入');
-  return output;
-}
-
-async function serveCycloneSplashCompat(req,res,gameRoot,loadSession) {
-  const relative='/js/plugins/CGMZ_SplashScreen.js',file=path.join(gameRoot,'js','plugins','CGMZ_SplashScreen.js'),source=await fsp.readFile(file,'utf8').catch(()=>null);
-  if(source===null)return text(res,404,'文件不存在');
-  const hasGate=/!CycloneSteam\.isSubscribedApp\(\s*\d+\s*\)/.test(source);
-  const output=hasGate?source.replace(/!CycloneSteam\.isSubscribedApp\(\s*\d+\s*\)/g,'false'):source;
-  if(hasGate)console.log('[雾灯插件净化] CGMZ_SplashScreen Steam 订阅门卫已中和');
-  return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession)
-}
-
+// mist: Sakura_MapNameExtend —— 顶层 require('fs')/require('path')/process.mainModule 浏览器化。
+// fs 用途仅在「测试模式导出 mapsData.txt」的开发工具路径（生产不会执行），浏览器下给安全占位即可。
 async function serveSakuraMapNameCompat(req,res,gameRoot,loadSession) {
   const relative='/js/plugins/Sakura_MapNameExtend.js',file=path.join(gameRoot,'js','plugins','Sakura_MapNameExtend.js');
   const source=await fsp.readFile(file,'utf8').catch(()=>null);
@@ -1029,7 +1002,9 @@ async function serveSakuraMapNameCompat(req,res,gameRoot,loadSession) {
   let patched=source.replace(fsDecl,fsStub).replace(pathDecl,pathStub).replace(baseFn,baseGuard);
   return serveCompatBuffer(req,res,Buffer.from(patched),'text/javascript; charset=utf-8',relative,loadSession);
 }
-
+// mist: SoR_DataNoteExtension_MZ —— 启动时同步读 data/SoRNote/ 的扩展备注（拼接到所有数据库对象 note 字段，
+// 游戏功能依赖）。浏览器无 fs：把备注文件全量内嵌为虚拟 fs，语义等价（跳过 .txt→_note 重生成，直接用现成 _note）。
+const soRNoteCache=new Map();
 async function serveSoRDataNoteCompat(req,res,gameRoot,loadSession) {
   const relative='/js/plugins/SoR_DataNoteExtension_MZ.js',file=path.join(gameRoot,'js','plugins','SoR_DataNoteExtension_MZ.js');
   const source=await fsp.readFile(file,'utf8').catch(()=>null);
@@ -1067,10 +1042,51 @@ async function serveSoRDataNoteCompat(req,res,gameRoot,loadSession) {
   patched=patched.split("const fs = require('fs');").join('const fs = __mistSoRFS;');
   return serveCompatBuffer(req,res,Buffer.from(patched),'text/javascript; charset=utf-8',relative,loadSession);
 }
-
-const soRNoteCache=new Map();
-
+async function serveMoviePictureCompat(req,res,gameRoot,loadSession) {
+  const relative='/js/plugins/MoviePicture.js',file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
+  const signature=/Bitmap_Video\.prototype\.play\s*=\s*function/.test(source)&&/this\._video\.play\s*\(\s*\)/.test(source)&&/Bitmap_Video\.prototype\._createVideo\s*=\s*function/.test(source)&&/document\.createElement\s*\(\s*['"]video['"]\s*\)/.test(source)&&/this\._video\.autoplay\s*=\s*true/.test(source);
+  const outerPath=/Game_Screen\.prototype\.setVideoPictureName\s*=\s*function\s*\(\s*movieName\s*,\s*useAlpha\s*,\s*useOuter\s*\)\s*\{\s*this\._videoUseAlpha\s*=\s*useAlpha\s*;\s*if\s*\(\s*useOuter\s*&&\s*!movieName\.match\s*\(\s*\/\^\[A-Z\]:\/\s*\)\s*\)\s*\{\s*const\s+path\s*=\s*require\s*\(\s*['"]path['"]\s*\)\s*;\s*this\._videoPictureName\s*=\s*path\.join\s*\(\s*path\.dirname\s*\(\s*StorageManager\.localFileDirectoryPath\s*\(\s*\)\s*\)\s*,\s*movieName\s*\)\s*;\s*\}\s*else\s*\{\s*this\._videoPictureName\s*=\s*movieName\s*;\s*\}\s*\}/;
+  if(!signature)return serveCompatBuffer(req,res,Buffer.from(source),'text/javascript; charset=utf-8',relative,loadSession);
+  const browserOuter=`Game_Screen.prototype.setVideoPictureName = function(movieName, useAlpha, useOuter) {\n        this._videoUseAlpha = useAlpha;\n        // mist: browser URLs are already rooted at the served game, so do not resolve a NW.js save-directory path.\n        this._videoPictureName = movieName;\n    }`;
+  const browserVideoPath=`ImageManager.getVideoFilePath = function(filename) {\n        // mist: MP_SET_OUTER_MOVIE passes a complete game-relative media URL, unlike ordinary MoviePicture names.\n        if (/^(?:[A-Z]:|https?:\\/\\/|\\/)/i.test(filename)) return filename;\n        if (/\\.(?:webm|mp4)(?:[?#].*)?$/i.test(filename) && /[\\/]/.test(filename)) return filename.split('/').map(encodeURIComponent).join('/');\n        return this.getVideoFileFolder() + encodeURIComponent(filename) + this.getVideoFileExt();\n    };`;
+  let patched=outerPath.test(source)?source.replace(outerPath,browserOuter):source;
+  const videoPath=/ImageManager\.getVideoFilePath\s*=\s*function\s*\(\s*filename\s*\)\s*\{\s*if\s*\(\s*!filename\.match\s*\(\s*\/\^\[A-Z\]:\/\s*\)\s*\)\s*\{\s*return\s*this\.getVideoFileFolder\s*\(\s*\)\s*\+\s*encodeURIComponent\s*\(\s*filename\s*\)\s*\+\s*this\.getVideoFileExt\s*\(\s*\)\s*;\s*\}\s*else\s*\{\s*return\s+filename\s*;\s*\}\s*\}/;
+  patched=videoPath.test(patched)?patched.replace(videoPath,browserVideoPath):patched;
+  const compat=`\n;(() => {\n  if(globalThis.__mistMoviePictureMobileCompat)return;globalThis.__mistMoviePictureMobileCompat=true;\n  const pending=globalThis.__mistPendingMedia=new Set(),previousMuted=new WeakMap();\n  const surface=error=>{console.error('[雾灯 MoviePicture]',error);setTimeout(()=>{throw error},0)};\n  const remember=video=>{if(!pending.has(video))previousMuted.set(video,!!video.muted);pending.add(video);video.muted=true;video.defaultMuted=true};\n  const retryMuted=(video,error)=>{if(error?.name!=='NotAllowedError')return surface(error);remember(video);let retry;try{retry=video.play()}catch(next){if(next?.name!=='NotAllowedError')surface(next);return}retry?.catch?.(next=>{if(next?.name!=='NotAllowedError')surface(next)})};\n  const originalPlay=Bitmap_Video.prototype.play;Bitmap_Video.prototype.play=function(){const video=this._video;if(!video)return;let result;try{result=video.play()}catch(error){retryMuted(video,error);return}result?.catch?.(error=>retryMuted(video,error));return result};\n  const originalCreate=Bitmap_Video.prototype._createVideo;Bitmap_Video.prototype._createVideo=function(){const result=originalCreate.apply(this,arguments),video=this._video;if(video){video.playsInline=true;video.setAttribute?.('playsinline','');video.setAttribute?.('webkit-playsinline','');if(globalThis.matchMedia?.('(pointer: coarse)')?.matches)remember(video)}return result};\n  if(Bitmap_Video.prototype.destroy){const originalDestroy=Bitmap_Video.prototype.destroy;Bitmap_Video.prototype.destroy=function(){const video=this._video;if(video){pending.delete(video);previousMuted.delete(video)}return originalDestroy.apply(this,arguments)}}\n  globalThis.__mistUnlockMedia=()=>{for(const video of [...pending]){const restore=previousMuted.get(video)??false;video.muted=restore;video.defaultMuted=restore;let result;try{result=video.play()}catch(error){if(error?.name==='NotAllowedError'){video.muted=true;video.defaultMuted=true}else{pending.delete(video);previousMuted.delete(video);surface(error);continue}}result?.catch?.(error=>{if(error?.name==='NotAllowedError'){video.muted=true;video.defaultMuted=true}else{pending.delete(video);previousMuted.delete(video);surface(error)}});pending.delete(video);previousMuted.delete(video)}};\n  globalThis.addEventListener?.('pointerdown',globalThis.__mistUnlockMedia,{passive:true});globalThis.addEventListener?.('touchend',globalThis.__mistUnlockMedia,{passive:true});\n})();\n`;
+  const close=/\}\)\(\);\s*$/.exec(patched);if(!close)return serveCompatBuffer(req,res,Buffer.from(patched),'text/javascript; charset=utf-8',relative,loadSession);const output=patched.slice(0,close.index)+compat+patched.slice(close.index);
+  return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession)
+}
+function pluginLoaderCompat(){return `\n;(() => {if(typeof PluginManager==='undefined'||PluginManager.__mistPluginVersions)return;const versions={Movie:'movie-browser-1',MoviePicture:'mobile-media-5',Sakura_MapNameExtend:'mapname-1',SoR_DataNoteExtension_MZ:'sornote-1',CsvAutoLoader:'csv-loader-1',CommonSave:'common-save-1',TS_CommonSave:'tscommonsave-1',TS_ReplayMode:'replay-mode-4',TS_Decode:'scenario-decode-3',TitleExtra:'title-extra-1',CGGallery:'cggallery-1',EventGallery:'eventgallery-1',SubFolderPicture:'subfolder-picture-1',DRS_BoostEngine:'drs-boost-2',enc_lv2d:'enc-lv2d-2',villaA_AnimationTitleButtonFilter1:'villa-a-1',stwv_allDataFlag:'stwv-flag-1',FlowerCore:'flower-core-1',Wataridori_AddFileSystem:'wataridori-1',Torigoya_Achievement2:'torigoya-1',NekoGakuen_SteamworksAPI:'steamworks-3',Ramza_PreTitleSplash_MZ:'ramza-splash-1',Chimaki_Lang:'chimaki-lang-1',JsScript76Set:'jsscript76-1',JsScript64Set:'jsscript64-1',SRD_UltraBase:'pirate-strip-1',SaveSlotCustom:'saveslot-1',Scene_HirokaTitle:'mist-title-video-2',CGMZ_SplashScreen:'cyclone-steam-1',PicturePointColor:'ppc-1',mtool_translator:'mtool-fast-1'};if(typeof PluginManager.makeUrl==='function'){const originalMake=PluginManager.makeUrl;PluginManager.makeUrl=function(filename){const plain=String(filename),base=plain.endsWith('.js')?plain.slice(0,-3):plain,url=originalMake.call(this,filename),version=versions[base];return version?url.replace(/(js[/]plugins[/])([^?]*[.]js)/,'$1.mistv/'+version+'/$2'):url}}else if(typeof PluginManager.loadScript==='function'){const originalLoad=PluginManager.loadScript;PluginManager.loadScript=function(name){const plain=String(name),base=plain.endsWith('.js')?plain.slice(0,-3):plain,version=versions[base];return originalLoad.call(this,version?'.mistv/'+version+'/'+base+'.js':plain)}}PluginManager.__mistPluginVersions=true})();\n`}
+function cgRoomSwitchFix(){return `\n;(() => {\n  if(globalThis.__mistCgRoomFix)return;globalThis.__mistCgRoomFix=true;globalThis.__mistCgRoomFixCount=0;\n  const apply=()=>{try{if(typeof $gameMap==='undefined'||typeof $gameSwitches==='undefined'||!$gameMap||!$gameSwitches)return;if($gameMap.mapId()===3&&$gameSwitches.value(318)&&!$gameSwitches.value(316)){$gameSwitches.setValue(316,true);globalThis.__mistCgRoomFixCount++;console.info('[雾灯] CG屋修复：已补齐开关316')}}catch(e){}};\n  setInterval(apply,600);setTimeout(apply,50);\n})();\n`}
+async function serveDrsBoostEngineCompat(req,res,gameRoot,gameId,loadSession,fileName='DRS_BoostEngine.js') {
+  const relative='/js/plugins/'+fileName,file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);
+  if(source===null)return text(res,404,'文件不存在');
+  const signature=/require\s*\(\s*["']fs["']\s*\)/.test(source)&&/require\s*\(\s*["']path["']\s*\)/.test(source)&&/[A-Za-z0-9]+_MainWindow.html/.test(source)&&/nw\.Window\.open/.test(source)&&/SceneManager\.update/.test(source);
+  const imports=/const\s+e=require\s*\(\s*["']fs["']\s*\)\s*,\s*n=require\s*\(\s*["']path["']\s*\)\s*;/;
+  const replacement='const e={writeFileSync(){},unlinkSync(){}},n={join:(...parts)=>parts.join("/")},process={cwd:()=>""},nw={Window:{open(){},get(){return {window:globalThis}}}};\n/* mist: browser-safe DRS_BoostEngine; keeps Alt+number speed controls and disables only the NW.js settings window */';
+  const output=signature&&imports.test(source)?source.replace(imports,replacement):source;
+  return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession);
+}
+async function serveDevExtractorCompat(req,res,gameRoot,loadSession) {
+  const file=path.join(gameRoot,'js','plugins','DRS_AllDataExtractor.js'),source=await fsp.readFile(file,'utf8').catch(()=>null);if(source===null)return text(res,404,'文件不存在');
+  const isExtractor=/require\s*\(\s*["']fs["']\s*\)/.test(source)&&/require\s*\(\s*["']path["']\s*\)/.test(source)&&/data_output/.test(source)&&/writeFileSync/.test(source),output=Buffer.from(isExtractor?'/* disabled: test-play data extractor */\n':source),tracker=trackLoadStream(req,res,loadSession,'/js/plugins/DRS_AllDataExtractor.js',output.length);res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});tracker.chunk(output.length);res.end(output);
+}
+const pirateStripCache=new Map();
 function fileExistsGuardFix(gameId){return `\n;(() => {\n  if(globalThis.__mistFileExistsGuard)return;globalThis.__mistFileExistsGuard=true;\n  const base=${JSON.stringify(path.posix.join('/games',gameId||''))};\n  globalThis.__mistExists=(p)=>{try{let s=String(p).replaceAll(String.fromCharCode(92),'/');while(s.startsWith('./'))s=s.slice(2);if(s.startsWith('www/'))s=s.slice(4);while(s.startsWith('/'))s=s.slice(1);if(!s)return false;const xhr=new XMLHttpRequest();xhr.open('HEAD',base+'/'+s.split('/').map(encodeURIComponent).join('/')+'?mistprobe=1',false);xhr.send(null);return xhr.status>=200&&xhr.status<400}catch(e){return false}};\n  const patch=()=>{try{if(typeof Game_Interpreter==='undefined')return;const proto=Game_Interpreter.prototype;if(!proto.command111||proto.command111.__mistExistsGuard)return;const orig=proto.command111;const wrapped=function(){const p=this._params;if(p&&String(p[0])==='12'&&typeof p[1]==='string'&&p[1].indexOf('existsSync(')>=0&&p[1].indexOf('require(')>=0){let code=p[1];code=code.split("require('fs').existsSync(").join('__mistExists(');code=code.split('require("fs").existsSync(').join('__mistExists(');let result=false;try{result=!!eval(code)}catch(e){console.warn('[雾灯] 存在性校验求值失败',e)}this._branch[this._indent]=result;if(result===false)this.skipBranch();return true}return orig.apply(this,arguments)};wrapped.__mistExistsGuard=true;proto.command111=wrapped}catch(e){}};\n  patch();setInterval(patch,1500);\n})();\n`}
+async function servePluginMarkerStripCompat(req,res,gameRoot,sub,loadSession){
+  const file=safeJoin(gameRoot,sub);if(!file)return null;
+  const stat=await fsp.stat(file).catch(()=>null);if(!stat?.isFile()||stat.size>4*1024*1024)return null;
+  const key=file+'|'+stat.mtimeMs+'|'+stat.size;let entry=pirateStripCache.get(key);
+  if(entry===undefined){
+    const source=await fsp.readFile(file,'utf8').catch(()=>null),stripped=source===null?null:stripPirateMarkerCode(source);
+    entry=stripped===null?null:Buffer.from(stripped,'utf8');
+    if(entry!==null)console.log('[雾灯插件净化] 已剥离盗版注入标记:',sub);
+    if(pirateStripCache.size>800)pirateStripCache.clear();
+    pirateStripCache.set(key,entry);
+  }
+  if(entry===null)return null;
+  return serveCompatBuffer(req,res,entry,'text/javascript; charset=utf-8',sub,loadSession);
+}
 async function serveSaveSlotCustomCompat(req,res,gameRoot,loadSession) {
   const relative='/js/plugins/SaveSlotCustom.js',file=path.join(gameRoot,'js','plugins','SaveSlotCustom.js'),source=await fsp.readFile(file,'utf8').catch(()=>null);
   if(source===null)return text(res,404,'文件不存在');
@@ -1080,11 +1096,119 @@ async function serveSaveSlotCustomCompat(req,res,gameRoot,loadSession) {
   const patched=source.split('JSON.parse(pluginParams.slotSettings)').join('JSON.parse(String(pluginParams.slotSettings||"").trim()||"[]")');
   return serveCompatBuffer(req,res,Buffer.from(patched),'text/javascript; charset=utf-8',relative,loadSession);
 }
-
-const _downscaleCache=new Map();const _downscaleCacheMax=24;
-function downscaleCacheGet(key){const v=_downscaleCache.get(key);if(v!==undefined){_downscaleCache.delete(key);_downscaleCache.set(key,v);return v}return undefined}
-function downscaleCacheSet(key,value){if(_downscaleCache.size>=_downscaleCacheMax){const oldest=_downscaleCache.keys().next().value;if(oldest!==undefined)_downscaleCache.delete(oldest)}_downscaleCache.set(key,value)}
-
+async function characterImageNames(...roots) {
+  const names=new Set();
+  for(const root of roots){
+    if(!root)continue;const base=path.join(root,'img','characters'),walk=async(dir,prefix='')=>{
+      const entries=await fsp.readdir(dir,{withFileTypes:true}).catch(()=>[]);
+      for(const entry of entries){if(names.size>=10000)break;if(entry.isSymbolicLink())continue;const relative=prefix?`${prefix}/${entry.name}`:entry.name,full=path.join(dir,entry.name);if(entry.isDirectory())await walk(full,relative);else if(entry.isFile()&&/\.(?:png|png_|rpgmvp)$/i.test(entry.name))names.add(relative.replace(/\.(?:png|png_|rpgmvp)$/i,''))}
+    };await walk(base)
+  }
+  return [...names].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}))
+}
+function encLv2dBrowserShim(scriptUrl) {
+  const gameBase=scriptUrl.replace(/\/js\/plugins\/[^/]*$/,'');
+  const shim=`;(() => {
+  if(globalThis.__mistEncLv2dShim)return;globalThis.__mistEncLv2dShim=true;
+  const gameBase=${JSON.stringify(gameBase)},toUrl=p=>String(p).replace(/\\\\/g,'/');
+  const syncStatus=url=>{try{const xhr=new XMLHttpRequest();xhr.open('GET',url,false);xhr.send(null);return xhr.status}catch{return 0}};
+  const fsShim={
+    existsSync:p=>{const s=syncStatus(toUrl(p));if(s>=200&&s<400)return true;if(/game_end_icon3|voice\.csv/i.test(String(p)))return true;return false},
+    readFileSync:(p,opt)=>{try{const xhr=new XMLHttpRequest();xhr.open('GET',toUrl(p),false);xhr.send(null);if(xhr.status>=400)throw new Error('ENOENT: '+p);return opt&&opt.encoding?xhr.responseText:xhr.response}catch{return opt&&opt.encoding?'':new Uint8Array(0)}},
+    writeFileSync:()=>{},readdirSync:()=>[],mkdirSync:()=>{},unlinkSync:()=>{},
+    statSync:p=>({isFile:()=>true,isDirectory:()=>false}),
+    readFile:(p,cb)=>{try{cb(null,fsShim.readFileSync(p))}catch(e){cb(e)}},
+    writeFile:(p,d,cb)=>{cb&&cb(null)}
+  };
+  const pathShim={
+    dirname:p=>{const s=String(p).replace(/\\\\/g,'/'),i=s.lastIndexOf('/');return i<=0?'/':s.slice(0,i)},
+    normalize:p=>String(p).replace(/\\\\/g,'/').replace(/\\/+\\//g,'/'),
+    join:(...a)=>a.join('/').replace(/\\\\/g,'/').replace(/\\/+\\//g,'/'),
+    basename:p=>{const s=String(p).replace(/\\\\/g,'/');return s.slice(s.lastIndexOf('/')+1)},
+    extname:p=>{const b=pathShim.basename(p),i=b.lastIndexOf('.');return i>=0?b.slice(i):''},
+    resolve:(...a)=>a.join('/').replace(/\\\\/g,'/')
+  };
+  globalThis.require=globalThis.require||function(id){
+    if(id==='fs')return fsShim;
+    if(id==='path')return pathShim;
+    if(id==='nw.gui')return {};
+    throw new Error('require('+id+') is not available in the browser');
+  };
+  // mist: 注入的 require/process 会让 Utils.isNwjs() 误判为 NW.js，导致
+  // initNwjs/StorageManager.isLocalMode/Input._wrapNwjsAlert 走桌面包代码而崩溃。
+  // 浏览器环境必须明确判定为非 NW.js。
+  if(typeof Utils!=='undefined'&&!Utils.__mistIsNwjsPatched){try{Utils.isNwjs=function(){return false};Utils.__mistIsNwjsPatched=true}catch{}}
+  if(!globalThis.process)globalThis.process={
+    mainModule:{filename:gameBase+'/Game.exe'},
+    argv:[gameBase+'/Game.exe'],
+    versions:{},
+    platform:'win32',
+    env:{},
+    cwd:()=>gameBase,
+    on:()=>{},
+    once:()=>{},
+    exit:()=>{}
+  };
+})();
+`;
+  return shim;
+}
+async function serveEncLv2dCompat(req,res,gameRoot,loadSession) {
+  const relative='/js/plugins/enc_lv2d.js',file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);
+  if(source===null)return text(res,404,'文件不存在');
+  const signature=/require\s*\(\s*['"]fs['"]\s*\)/.test(source)&&/setMotionSeData/.test(source)&&/SceneManager/.test(source)&&/live2dModel/.test(source)&&/process\s*\[?['"]?mainModule/.test(source)||/require\s*\(\s*['"]fs['"]\s*\)/.test(source)&&/setMotionSeData/.test(source)&&/game_end_icon3/.test(source);
+  if(!signature)return serveCompatBuffer(req,res,Buffer.from(source),'text/javascript; charset=utf-8',relative,loadSession);
+  const scriptUrl=(req.headers.host?`http://${req.headers.host}`:'')+req.url.replace(/\?.*$/,''),output=Buffer.from(encLv2dBrowserShim(scriptUrl)+source);
+  return serveCompatBuffer(req,res,output,'text/javascript; charset=utf-8',relative,loadSession)
+}
+// mist: 爱衣与恶魔与欲望诅咒（Steam 版）把 CycloneSteam.isSubscribedApp(3396400) 当 DRM 门卫
+// 放在 CGMZ_SplashScreen 的离场逻辑里：浏览器无 greenworks → 恒 false → 卡死在启动画面并
+// 打印「请尝试重启Steam」。浏览器里该订阅检查不可能通过，把门卫恒真化：!CycloneSteam.isSubscribedApp(N) → false。
+async function serveCycloneSplashCompat(req,res,gameRoot,loadSession) {
+  const relative='/js/plugins/CGMZ_SplashScreen.js',file=path.join(gameRoot,'js','plugins','CGMZ_SplashScreen.js'),source=await fsp.readFile(file,'utf8').catch(()=>null);
+  if(source===null)return text(res,404,'文件不存在');
+  const hasGate=/!CycloneSteam\.isSubscribedApp\(\s*\d+\s*\)/.test(source);
+  const output=hasGate?source.replace(/!CycloneSteam\.isSubscribedApp\(\s*\d+\s*\)/g,'false'):source;
+  if(hasGate)console.log('[雾灯插件净化] CGMZ_SplashScreen Steam 订阅门卫已中和');
+  return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession)
+}
+async function serveVillaAAnimationTitleCompat(req,res,gameRoot,loadSession) {
+  const relative='/js/plugins/villaA_AnimationTitleButtonFilter1.js',file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);
+  if(source===null)return text(res,404,'文件不存在');
+  const signature=/pluginName\s*=\s*'AnimationTitleButtonFilter1'/.test(source)&&/PluginManager\s*\[\s*['"]parameters['"]\s*\]\s*\(\s*pluginName\s*\)/.test(source)&&/AnimationTitleButtonFilter1/.test(source);
+  if(!signature)return serveCompatBuffer(req,res,Buffer.from(source),'text/javascript; charset=utf-8',relative,loadSession);
+  // mist: 插件源码硬编码 pluginName='AnimationTitleButtonFilter1'（无 villaA_ 前缀），
+  // 而 $plugins 注册名为 villaA_AnimationTitleButtonFilter1，导致 PluginManager.parameters()
+  // 查不到参数返回 {} → JSON.parse(undefined) 崩溃。将查询名改为注册名。
+  const output=source.replace(/pluginName\s*=\s*'AnimationTitleButtonFilter1'/,"pluginName='villaA_AnimationTitleButtonFilter1'");
+  return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession)
+}
+const _decryptedCache=new Map();const _decryptedCacheMax=512;
+function decryptedCacheGet(key){const v=_decryptedCache.get(key);if(v!==undefined){_decryptedCache.delete(key);_decryptedCache.set(key,v);return v}return undefined}
+function decryptedCacheSet(key,value){if(_decryptedCache.size>=_decryptedCacheMax){const oldest=_decryptedCache.keys().next().value;if(oldest!==undefined)_decryptedCache.delete(oldest)}_decryptedCache.set(key,value)}
+const _transparentPng=Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63606060f80f0001040100f5b6e5f70000000049454e44ae426082','hex');
+async function serveEliPictureCompat(req,res,gameRoot,sub,loadSession) {
+  // mist: エリィは村の共有妻 (11a147e1) 存档界面插件 NUUN_SaveScreen_3 配置 BackGroundImg="pictures"，
+  // NUUN_Base 的 ImageManager.nuun_LoadPictures 用 loadBitmap("img/", filename) 拼出 img/pictures.png，
+  // 而磁盘上 pictures 是目录 → 404 → weakNetworkRetry 无限重试 → Scene_Load 永不就绪卡死转圈。
+  // 该背景图是装饰性占位（存档列表背景）。注意：此游戏是自定义加密引擎（_startDecrypting 请求 url+"_"，
+  // Utils.decryptArrayBuffer 校验 RPGMV 头后 XOR 解密），所以占位图必须以 RPGMV 加密格式返回——
+  // 引擎解密后才能得到可显示的透明 PNG，否则明文会被 decryptArrayBuffer 抛 Decryption error。
+  if(sub!=='/img/pictures.png'&&sub!=='/img/pictures.png_')return null;
+  const keys=await encryptionKeys(gameRoot),key=keys&&keys[0]&&keys[0].length===16?keys[0]:null;
+  let payload=_transparentPng;
+  if(key){
+    const body=Buffer.from(_transparentPng);
+    for(let i=0;i<16&&i<body.length;i++)body[i]^=key[i];
+    payload=Buffer.concat([RPG_HEADER,body]);
+  }
+  res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':payload.length,'Cache-Control':'public, max-age=86400'});
+  return res.end(payload);
+}
+// mist: 通用缺图兜底 —— /img/** 请求的文件不存在时返回透明 PNG（MV 加密格式，前 16 字节 XOR key 重加密），
+// 避免任何游戏因"单张图 404"陷入 Bitmap _loadingState='error' → CacheMap.isReady() 永假 → 场景卡死。
+// 实例：マグノリアの鎧姫 (d503ac6f) 标题菜单 Command_3.rpgmvp 在磁盘上缺失 → Scene_Title 永不 ready。
+// 存在的文件不拦截（返回 null 走原路径）；无 key 的游戏返回明文透明 PNG。
 async function serveMissingImageFallback(req,res,gameRoot,sub){
   if(!/^\/img\/.+\.(?:rpgmvp|png_|png)$/i.test(sub))return null;
   const file=path.join(gameRoot,...sub.slice(1).split('/'));
@@ -1111,7 +1235,9 @@ async function serveMissingImageFallback(req,res,gameRoot,sub){
 // 对 /img/ 下的超限图片：解密 → 等比降采样至 ≤MAX_TEXTURE_SIZE → 原格式重封装（RMMV 加密
 // 或明文 PNG）返回。引擎 Decrypter.decryptArrayBuffer 解密环节完全不变，拿到的是限内尺寸。
 // 不适用/未超限 → 返回 null，走原 serveFile 原样流出（不影响其它游戏与路径）。
-
+const _downscaleCache=new Map();const _downscaleCacheMax=24;
+function downscaleCacheGet(key){const v=_downscaleCache.get(key);if(v!==undefined){_downscaleCache.delete(key);_downscaleCache.set(key,v);return v}return undefined}
+function downscaleCacheSet(key,value){if(_downscaleCache.size>=_downscaleCacheMax){const oldest=_downscaleCache.keys().next().value;if(oldest!==undefined)_downscaleCache.delete(oldest)}_downscaleCache.set(key,value)}
 // 读取图片尺寸（前 48 字节；支持明文 PNG、RMMV/MZ 加密 .rpgmvp/.png_ 的 16 字节签名偏移）
 async function readImageDims(file){
   const fh=await fsp.open(file,'r').catch(()=>null);if(!fh)return null;
@@ -1198,238 +1324,6 @@ async function serveImageTextureCompat(req,res,gameRoot,sub){
   res.writeHead(200,{'Content-Type':payload.mime,'Content-Length':payload.data.length,'Cache-Control':'public, max-age=300'});
   if(req.method==='HEAD')return res.end();
   return res.end(payload.data);
-}
-
-let m4aTranscodeQueue = Promise.resolve();
-async function serveM4aFallback(req,res,root,sub,gameId,loadSession) {
-  if(!/\.m4a$/i.test(sub)) return false;
-  let decoded;
-  try{ decoded=decodeURIComponent(sub.replace(/%(?![\\da-f]{2})/gi,'%25')); }catch{ return false; }
-  const rel = decoded.replace(/^\/+/,'');
-  if(!rel || rel.includes('..')) return false;
-  const oggRel = '/' + rel.replace(/\.m4a$/i,'.ogg');
-  const oggFile = safeJoin(root, oggRel);
-  if(!oggFile) return false;
-  const oggStat = await fsp.stat(oggFile).catch(()=>null);
-  if(!oggStat?.isFile()) return false;
-  const cacheFile = path.join(M4A_CACHE_DIR, gameId, oggRelToCacheRel(rel));
-  let stat = await fsp.stat(cacheFile).catch(()=>null);
-  if(!stat?.isFile()){
-    const task = m4aTranscodeQueue.then(async()=>{
-      const again = await fsp.stat(cacheFile).catch(()=>null);
-      if(again?.isFile()) return;
-      console.log(`[m4a] 转码 ${oggRel} → ${cacheFile}`);
-      await transcodeOggToM4a(oggFile, cacheFile, FFMPEG_BIN);
-    });
-    m4aTranscodeQueue = task.catch(err=>{ console.error('[m4a] 转码失败', err.message); });
-    try{ await task; }catch(err){ console.error('[m4a] 转码失败', err.message); return false; }
-    stat = await fsp.stat(cacheFile).catch(()=>null);
-    if(!stat?.isFile()) return false;
-  }
-  const headers={'Content-Type':'audio/mp4','Cache-Control':'public, max-age=86400','Accept-Ranges':'bytes'};
-  const range=req.headers.range;
-  if(range){
-    const match=/bytes=(\d*)-(\d*)/.exec(range);
-    if(match){ const start=match[1]?Number(match[1]):0,end=match[2]?Math.min(Number(match[2]),stat.size-1):stat.size-1;
-      if(start<=end && start<stat.size){res.writeHead(206,{...headers,'Content-Range':`bytes ${start}-${end}/${stat.size}`,'Content-Length':end-start+1});const stream=fs.createReadStream(cacheFile,{start,end}),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size,start);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);return true;}
-    }
-    res.writeHead(416,{'Content-Range':`bytes */${stat.size}`}); return res.end(),true;
-  }
-  res.writeHead(200,{...headers,'Content-Length':stat.size});
-  if(req.method==='HEAD') return true;
-  const stream=fs.createReadStream(cacheFile),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);
-  return true;
-}
-
-// mist: 加密音频（.rpgmvo）在移动端的 m4a 兜底。
-// 手机 MV 的 audioFileExt() 返回 '.m4a'，经 Decrypter.extToEncryptExt 变成 '.rpgmvm' 请求；
-// 发行包通常只有 '.rpgmvo'（加密 ogg），没有 '.rpgmvm' → 404 静音。
-// 这里把 .rpgmvo 解密 → 转码为 AAC(m4a) → 按同款旧式格式重新加密返回，客户端解密后即可播放。
-
-async function serveEncryptedAudioM4a(req,res,root,sub,game,loadSession){
-  if(!/\.rpgmvm$/i.test(sub)) return false;
-  let decoded;
-  try{ decoded=decodeURIComponent(sub.replace(/%(?![\da-f]{2})/gi,'%25')); }catch{ return false; }
-  const rel=decoded.replace(/^\/+/,'');
-  if(!rel||rel.includes('..')) return false;
-  const srcFile=safeJoin(root,'/'+rel.replace(/\.rpgmvm$/i,'.rpgmvo'));
-  if(!srcFile) return false;
-  const srcStat=await fsp.stat(srcFile).catch(()=>null);
-  if(!srcStat?.isFile()) return false;
-  let key=await loadEncryptionKey(root);
-  if(!key){ const keyRoot=await resourceRootFor(game,'/data/System.json',root); if(keyRoot&&keyRoot!==root) key=await loadEncryptionKey(keyRoot); }
-  if(!key){ console.error('[m4a] 加密音频缺少 encryptionKey，无法转码:',rel); return false; }
-  const cacheFile=path.join(M4A_CACHE_DIR,game.id,rel.replace(/\.rpgmvm$/i,'.m4a'));
-  let stat=await fsp.stat(cacheFile).catch(()=>null);
-  if(!stat?.isFile()){
-    const task=m4aTranscodeQueue.then(async()=>{
-      const again=await fsp.stat(cacheFile).catch(()=>null);
-      if(again?.isFile()) return;
-      const encrypted=await fsp.readFile(srcFile);
-      const plain=decryptLegacyMv(encrypted,key);
-      if(!plain) throw new Error('MV 加密格式不匹配（仅支持旧式固定头格式）');
-      console.log(`[m4a] 解密并转码加密音频 ${rel}`);
-      await transcodeOggBufferToM4a(plain,cacheFile,FFMPEG_BIN);
-    });
-    m4aTranscodeQueue=task.catch(err=>{ console.error('[m4a] 加密音频转码失败',err.message); });
-    try{ await task; }catch(err){ console.error('[m4a] 加密音频转码失败',err.message); return false; }
-    stat=await fsp.stat(cacheFile).catch(()=>null);
-    if(!stat?.isFile()) return false;
-  }
-  const plainM4a=await fsp.readFile(cacheFile);
-  const body=encryptLegacyMv(plainM4a,key);
-  res.writeHead(200,{'Content-Type':'audio/mp4','Content-Length':body.length,'Cache-Control':'public, max-age=86400'});
-  if(req.method==='HEAD') return true;
-  res.end(body);
-  return true;
-}
-
-// mist: ヤレるチケット(ed4734b8) 的 JsScript64Set.js（Thirop ParticleEditor 开发工具）与 76
-// 字节级同一坏块（帮助模板 2 处未闭合字符串）→ 整个插件 SyntaxError。复用同一修复器；
-// 插件本体在三重 isNwjs/test 守卫后惰性，浏览器侧修复不引入行为差。
-async function serveJsScript64SetCompat(req,res,gameRoot,loadSession){
-  const file=path.join(gameRoot,'js','plugins','JsScript64Set.js');
-  const source=await fsp.readFile(file,'utf8').catch(()=>null);
-  if(source===null)return text(res,404,'文件不存在');
-  const stripped=source.charCodeAt(0)===0xFEFF?source.slice(1):source;
-  const output=Buffer.from(fixJsScript76Set(stripped),'utf8');
-  res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});
-  return res.end(output);
-}
-// mist: PicturePointColor.js（ピクチャ取色）—— 画像読み込み中の Bitmap（0×0）や空名
-// （bitmap null）で NaN/Infinity 座標 → 現代 Chromium は getImageData(NaN,…) が
-// TypeError "Value is not of type 'long'." → 事件解译器异常 → 场景停止（回想报错）。
-// 修正: 几何/bitmap 守卫返回 -1（ピクチャ外扱い）。读取完成后自动恢复正常取色。
-async function servePicturePointColorCompat(req,res,gameRoot,loadSession){
-  const file=path.join(gameRoot,'js','plugins','PicturePointColor.js');
-  const source=await fsp.readFile(file,'utf8').catch(()=>null);
-  if(source===null)return text(res,404,'文件不存在');
-  const {source:fixed,changed}=fixPicturePointColor(source.replace(/^\uFEFF/,''));
-  if(changed)console.log('[雾灯兼容] PicturePointColor.js 取色几何守卫已注入');
-  const output=Buffer.from(fixed,'utf8');
-  res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});
-  return res.end(output);
-}
-async function serveJsScript76SetCompat(req,res,gameRoot,loadSession){
-  const file=path.join(gameRoot,'js','plugins','JsScript76Set.js');
-  const source=await fsp.readFile(file,'utf8').catch(()=>null);
-  if(source===null)return text(res,404,'文件不存在');
-  const output=Buffer.from(fixJsScript76Set(source.replace(/^\uFEFF/,'')),'utf8');
-  res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});
-  return res.end(output);
-}
-
-// mist: 移动端 WebGL MAX_TEXTURE_SIZE 上限（Adreno/Mali 常见 4096），超出即静默黑屏；
-// 服务端对超限图片解密→降采样→重加密返回。可用 config.maxTextureSize 覆盖（测试用小值验证管线）。
-const MAX_TEXTURE_SIZE_CONFIG = Number(config.maxTextureSize || 0) || 0;
-function textureMaxForRequest(req){
-  if(MAX_TEXTURE_SIZE_CONFIG>0)return MAX_TEXTURE_SIZE_CONFIG;
-  const m=/mistmts=(\d+)/.exec(req.headers.cookie||'');const client=m?Number(m[1]):0;
-  if(client>0)return client;
-  const ua=req.headers['user-agent']||'';
-  if(/Android|iPhone|iPad|iPod|Mobile/i.test(ua))return 4096;
-  return 16384;
-}
-const M4A_CACHE_DIR = path.join(DATA_DIR, 'audio-m4a');
-const FFMPEG_BIN = process.env.FFMPEG_PATH || config.ffmpegPath || 'ffmpeg';
-
-async function characterImageNames(...roots) {
-  const names=new Set();
-  for(const root of roots){
-    if(!root)continue;const base=path.join(root,'img','characters'),walk=async(dir,prefix='')=>{
-      const entries=await fsp.readdir(dir,{withFileTypes:true}).catch(()=>[]);
-      for(const entry of entries){if(names.size>=10000)break;if(entry.isSymbolicLink())continue;const relative=prefix?`${prefix}/${entry.name}`:entry.name,full=path.join(dir,entry.name);if(entry.isDirectory())await walk(full,relative);else if(entry.isFile()&&/\.(?:png|png_|rpgmvp)$/i.test(entry.name))names.add(relative.replace(/\.(?:png|png_|rpgmvp)$/i,''))}
-    };await walk(base)
-  }
-  return [...names].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}))
-}
-function encLv2dBrowserShim(scriptUrl) {
-  const gameBase=scriptUrl.replace(/\/js\/plugins\/[^/]*$/,'');
-  const shim=`;(() => {
-  if(globalThis.__mistEncLv2dShim)return;globalThis.__mistEncLv2dShim=true;
-  const gameBase=${JSON.stringify(gameBase)},toUrl=p=>String(p).replace(/\\\\/g,'/');
-  const syncStatus=url=>{try{const xhr=new XMLHttpRequest();xhr.open('GET',url,false);xhr.send(null);return xhr.status}catch{return 0}};
-  const fsShim={
-    existsSync:p=>{const s=syncStatus(toUrl(p));if(s>=200&&s<400)return true;if(/game_end_icon3|voice\.csv/i.test(String(p)))return true;return false},
-    readFileSync:(p,opt)=>{try{const xhr=new XMLHttpRequest();xhr.open('GET',toUrl(p),false);xhr.send(null);if(xhr.status>=400)throw new Error('ENOENT: '+p);return opt&&opt.encoding?xhr.responseText:xhr.response}catch{return opt&&opt.encoding?'':new Uint8Array(0)}},
-    writeFileSync:()=>{},readdirSync:()=>[],mkdirSync:()=>{},unlinkSync:()=>{},
-    statSync:p=>({isFile:()=>true,isDirectory:()=>false}),
-    readFile:(p,cb)=>{try{cb(null,fsShim.readFileSync(p))}catch(e){cb(e)}},
-    writeFile:(p,d,cb)=>{cb&&cb(null)}
-  };
-  const pathShim={
-    dirname:p=>{const s=String(p).replace(/\\\\/g,'/'),i=s.lastIndexOf('/');return i<=0?'/':s.slice(0,i)},
-    normalize:p=>String(p).replace(/\\\\/g,'/').replace(/\\/+\\//g,'/'),
-    join:(...a)=>a.join('/').replace(/\\\\/g,'/').replace(/\\/+\\//g,'/'),
-    basename:p=>{const s=String(p).replace(/\\\\/g,'/');return s.slice(s.lastIndexOf('/')+1)},
-    extname:p=>{const b=pathShim.basename(p),i=b.lastIndexOf('.');return i>=0?b.slice(i):''},
-    resolve:(...a)=>a.join('/').replace(/\\\\/g,'/')
-  };
-  globalThis.require=globalThis.require||function(id){
-    if(id==='fs')return fsShim;
-    if(id==='path')return pathShim;
-    if(id==='nw.gui')return {};
-    throw new Error('require('+id+') is not available in the browser');
-  };
-  // mist: 注入的 require/process 会让 Utils.isNwjs() 误判为 NW.js，导致
-  // initNwjs/StorageManager.isLocalMode/Input._wrapNwjsAlert 走桌面包代码而崩溃。
-  // 浏览器环境必须明确判定为非 NW.js。
-  if(typeof Utils!=='undefined'&&!Utils.__mistIsNwjsPatched){try{Utils.isNwjs=function(){return false};Utils.__mistIsNwjsPatched=true}catch{}}
-  if(!globalThis.process)globalThis.process={
-    mainModule:{filename:gameBase+'/Game.exe'},
-    argv:[gameBase+'/Game.exe'],
-    versions:{},
-    platform:'win32',
-    env:{},
-    cwd:()=>gameBase,
-    on:()=>{},
-    once:()=>{},
-    exit:()=>{}
-  };
-})();
-`;
-  return shim;
-}
-async function serveEncLv2dCompat(req,res,gameRoot,loadSession) {
-  const relative='/js/plugins/enc_lv2d.js',file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);
-  if(source===null)return text(res,404,'文件不存在');
-  const signature=/require\s*\(\s*['"]fs['"]\s*\)/.test(source)&&/setMotionSeData/.test(source)&&/SceneManager/.test(source)&&/live2dModel/.test(source)&&/process\s*\[?['"]?mainModule/.test(source)||/require\s*\(\s*['"]fs['"]\s*\)/.test(source)&&/setMotionSeData/.test(source)&&/game_end_icon3/.test(source);
-  if(!signature)return serveCompatBuffer(req,res,Buffer.from(source),'text/javascript; charset=utf-8',relative,loadSession);
-  const scriptUrl=(req.headers.host?`http://${req.headers.host}`:'')+req.url.replace(/\?.*$/,''),output=Buffer.from(encLv2dBrowserShim(scriptUrl)+source);
-  return serveCompatBuffer(req,res,output,'text/javascript; charset=utf-8',relative,loadSession)
-}
-async function serveVillaAAnimationTitleCompat(req,res,gameRoot,loadSession) {
-  const relative='/js/plugins/villaA_AnimationTitleButtonFilter1.js',file=path.join(gameRoot,...relative.slice(1).split('/')),source=await fsp.readFile(file,'utf8').catch(()=>null);
-  if(source===null)return text(res,404,'文件不存在');
-  const signature=/pluginName\s*=\s*'AnimationTitleButtonFilter1'/.test(source)&&/PluginManager\s*\[\s*['"]parameters['"]\s*\]\s*\(\s*pluginName\s*\)/.test(source)&&/AnimationTitleButtonFilter1/.test(source);
-  if(!signature)return serveCompatBuffer(req,res,Buffer.from(source),'text/javascript; charset=utf-8',relative,loadSession);
-  // mist: 插件源码硬编码 pluginName='AnimationTitleButtonFilter1'（无 villaA_ 前缀），
-  // 而 $plugins 注册名为 villaA_AnimationTitleButtonFilter1，导致 PluginManager.parameters()
-  // 查不到参数返回 {} → JSON.parse(undefined) 崩溃。将查询名改为注册名。
-  const output=source.replace(/pluginName\s*=\s*'AnimationTitleButtonFilter1'/,"pluginName='villaA_AnimationTitleButtonFilter1'");
-  return serveCompatBuffer(req,res,Buffer.from(output),'text/javascript; charset=utf-8',relative,loadSession)
-}
-const _decryptedCache=new Map();const _decryptedCacheMax=512;
-function decryptedCacheGet(key){const v=_decryptedCache.get(key);if(v!==undefined){_decryptedCache.delete(key);_decryptedCache.set(key,v);return v}return undefined}
-function decryptedCacheSet(key,value){if(_decryptedCache.size>=_decryptedCacheMax){const oldest=_decryptedCache.keys().next().value;if(oldest!==undefined)_decryptedCache.delete(oldest)}_decryptedCache.set(key,value)}
-const _transparentPng=Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63606060f80f0001040100f5b6e5f70000000049454e44ae426082','hex');
-async function serveEliPictureCompat(req,res,gameRoot,sub,loadSession) {
-  // mist: エリィは村の共有妻 (11a147e1) 存档界面插件 NUUN_SaveScreen_3 配置 BackGroundImg="pictures"，
-  // NUUN_Base 的 ImageManager.nuun_LoadPictures 用 loadBitmap("img/", filename) 拼出 img/pictures.png，
-  // 而磁盘上 pictures 是目录 → 404 → weakNetworkRetry 无限重试 → Scene_Load 永不就绪卡死转圈。
-  // 该背景图是装饰性占位（存档列表背景）。注意：此游戏是自定义加密引擎（_startDecrypting 请求 url+"_"，
-  // Utils.decryptArrayBuffer 校验 RPGMV 头后 XOR 解密），所以占位图必须以 RPGMV 加密格式返回——
-  // 引擎解密后才能得到可显示的透明 PNG，否则明文会被 decryptArrayBuffer 抛 Decryption error。
-  if(sub!=='/img/pictures.png'&&sub!=='/img/pictures.png_')return null;
-  const keys=await encryptionKeys(gameRoot),key=keys&&keys[0]&&keys[0].length===16?keys[0]:null;
-  let payload=_transparentPng;
-  if(key){
-    const body=Buffer.from(_transparentPng);
-    for(let i=0;i<16&&i<body.length;i++)body[i]^=key[i];
-    payload=Buffer.concat([RPG_HEADER,body]);
-  }
-  res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':payload.length,'Cache-Control':'public, max-age=86400'});
-  return res.end(payload);
 }
 async function serveItankiDKToolsCompat(req,res,gameRoot,relative,loadSession) {
   // mist: {異端秘律} (0094b0e0)：DKTools 在 SceneManager.initialize（main.js load 回调）立即执行
@@ -1518,7 +1412,83 @@ async function serveItankiCubismCompat(req,res,gameRoot,loadSession) {
   res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});
   return res.end(output);
 }
-async function serveHirokaEncryptedCompat(req,res,gameRoot,sub,loadSession) {
+// mist: 凍堂ヒロカ 标题动画视频化——跳过 215 帧预载，改用服务端渲染的 VP9+alpha WebM
+// （硬件解码、非主线程 → 主线程不被 1.8GB 纹理解码占满，标题即刻可交互；无视频时零改动回退）
+async function serveHirokaTitleExtCompat(req,res,gameRoot,loadSession) {
+  const rel='/js/plugins/Scene_HirokaTitle.js';
+  const source=await fsp.readFile(path.join(gameRoot,...rel.slice(1).split('/')),'utf8').catch(()=>null);
+  if(source===null)return null;
+  let s=source.split(String.fromCharCode(13)).join('');
+  const A=`        const imagesEntry = param.animations.map(path => {
+            return [path, ImageManager.loadTitle2(path)];
+        });
+        DataManager._preloadImages = Object.fromEntries(imagesEntry);`;
+  const A2=`        if (!window.__mistTitleVideo) {
+        const imagesEntry = param.animations.map(path => {
+            return [path, ImageManager.loadTitle2(path)];
+        });
+        DataManager._preloadImages = Object.fromEntries(imagesEntry);
+        } else { DataManager._preloadImages = {}; }`;
+  const B="this._backSprite2 = new Sprite_SimpleAnimation('frame'";
+  const B2="this._backSprite2 = (window.__mistTitleVideo && window.MistTitleVideo.create(window.__mistTitleVideo)) || new Sprite_SimpleAnimation('frame'";
+  const C=`        param.animations.forEach(path => {
+            ImageManager.loadTitle2(path);
+        });`;
+  const C2=`        if (!window.__mistTitleVideo) param.animations.forEach(path => {
+            ImageManager.loadTitle2(path);
+        });`;
+  if(s.split(A).length-1!==1||s.split(B).length-1!==1||s.split(C).length-1!==1)return null;
+s=s.replace(A,A2).replace(B,B2).replace(C,C2);
+  s+=MIST_TITLE_VIDEO_CLIENT;
+  return serveCompatBuffer(req,res,Buffer.from(s,'utf8'),'text/javascript; charset=utf-8',rel,loadSession);
+}
+const MIST_TITLE_VIDEO_CLIENT=`
+;(() => {
+  if (window.MistTitleVideo) return;
+  class MistTitleVideoSprite extends Sprite {
+    constructor() {
+      super(new Bitmap(Graphics.width, Graphics.height));
+      this._mistVideo = null;
+      this._mistReady = false;
+      this._mistRunning = false;
+    }
+    init(url) {
+      const video = document.createElement('video');
+      video.muted = true; video.loop = true; video.playsInline = true; video.preload = 'auto';
+      video.src = url;
+      video.addEventListener('loadeddata', () => { this._mistReady = true; });
+      video.play().catch(() => {});
+      this._mistVideo = video;
+      this._mistRunning = true;
+      return this;
+    }
+    isReady() { return this._mistReady; }
+    start() { this._mistRunning = true; if (this._mistVideo) this._mistVideo.play().catch(() => {}); }
+    stop() {} pause() {} resume() {} fadeIn() {} fadeOut() {} inFade() { return false; }
+    update() {
+      const v = this._mistVideo;
+      if (this._mistRunning && v && v.readyState >= 2 && v.currentTime !== this._mistLastT) {
+        try {
+          this._mistLastT = v.currentTime;
+          const b = this.bitmap;
+          if (!this._mistReady) this._mistReady = true;
+          b._context.clearRect(0, 0, b.width, b.height);
+          b._context.drawImage(v, 0, 0, b.width, b.height);
+          b._baseTexture.update();
+        } catch (e) {}
+      }
+      Sprite.prototype.update.call(this);
+    }
+  }
+  window.MistTitleVideo = {
+    create(url) {
+      if (!url) return null;
+      try { return new MistTitleVideoSprite().init(url); } catch (e) { return null; }
+    }
+  };
+})();
+`;
+async function serveHirokaEncryptedCompat(req,res,gameRoot,sub,loadSession,gameId) {
   // mist: 凍堂ヒロカの隷雄譚 (a449fc1a) 自定义加密引擎——服务端解密 + 引擎明文路径双保险。
   // 背景：引擎 rmmz_scenes.js 调 setEncryptionInfo(true,true,key)，Bitmap._startDecrypting 请求 url+'_'
   // 由 Utils.decryptArrayBuffer 解密。但调用链 url 形态混乱：有的带 '_'（menu_window.png_ → 原逻辑拼出
@@ -1543,10 +1513,10 @@ async function serveHirokaEncryptedCompat(req,res,gameRoot,sub,loadSession) {
     if(/\.(?:png_|png)$/i.test(cand)){
       if(data.subarray(0,16).equals(RPG_HEADER)){
         const image=decryptRpgImage(data,keys);
-        if(image){const payload={type:image.type,data:image.output};decryptedCacheSet(cacheKey,payload);res.writeHead(200,{'Content-Type':payload.type,'Content-Length':payload.data.length,'Cache-Control':'public, max-age=86400'});return res.end(payload.data)}
+        if(image){const payload=await finalizeHirokaImage(req,{type:image.type,data:image.output},sub,gameId);decryptedCacheSet(cacheKey,payload);res.writeHead(200,{'Content-Type':payload.type,'Content-Length':payload.data.length,'Cache-Control':'public, max-age=86400'});return res.end(payload.data)}
       }else{
         // 已是明文图片
-        const payload={type:'image/png',data};decryptedCacheSet(cacheKey,payload);res.writeHead(200,{'Content-Type':payload.type,'Content-Length':payload.data.length,'Cache-Control':'public, max-age=86400'});return res.end(payload.data)
+        const payload=await finalizeHirokaImage(req,{type:'image/png',data},sub,gameId);decryptedCacheSet(cacheKey,payload);res.writeHead(200,{'Content-Type':payload.type,'Content-Length':payload.data.length,'Cache-Control':'public, max-age=86400'});return res.end(payload.data)
       }
     }
     if(/\.(?:ogg_|ogg)$/i.test(cand)){
@@ -1699,6 +1669,13 @@ function reportedGameCompat(gameId,flags) {
 function weakNetworkCompat(gameId,flags) {
   return `\n;(() => {\n  if(window.__mistWeakNetworkRetry)return;window.__mistWeakNetworkRetry=true;${reportedGameCompat(gameId,flags)}\n  const encodeBarePercent=url=>typeof url==='string'?url.replace(/%(?![0-9a-f]{2})/gi,'%25'):url;\n  if(typeof Bitmap!=='undefined'&&Bitmap.prototype._requestImage&&!Bitmap.prototype._requestImage.__mistPercent){const original=Bitmap.prototype._requestImage;const wrapped=function(url){return original.call(this,encodeBarePercent(url))};wrapped.__mistPercent=true;Bitmap.prototype._requestImage=wrapped}\n  if(typeof Decrypter!=='undefined'&&Decrypter.decryptImg&&!Decrypter.decryptImg.__mistPercent){const original=Decrypter.decryptImg;const wrapped=function(url,...args){return original.call(this,encodeBarePercent(url),...args)};wrapped.__mistPercent=true;Decrypter.decryptImg=wrapped}\n  const delays=[1000,2000,3000,5000,8000,12000,15000,20000,30000,45000,60000,60000];\n  if(typeof ResourceHandler!=='undefined')ResourceHandler._defaultRetryInterval=delays;\n  if(typeof Bitmap!=='undefined'&&!Bitmap.prototype.__mistWeakNetworkRetry&&Bitmap.prototype._onError&&Bitmap.prototype.retry){const failed=Bitmap.prototype._onError;Bitmap.prototype._onError=function(){if(this.__mistPermanentFailure)return failed.apply(this,arguments);this.__mistRetryCount=(this.__mistRetryCount||0)+1;if(this.__mistRetryCount<=delays.length){this._loadingState='retrying';setTimeout(()=>this.retry(),delays[this.__mistRetryCount-1]);window.parent?.postMessage({type:'mist-resource-retry',kind:'image',attempt:this.__mistRetryCount},'*')}else failed.apply(this,arguments)};const loaded=Bitmap.prototype._onLoad;if(loaded)Bitmap.prototype._onLoad=function(){this.__mistRetryCount=0;return loaded.apply(this,arguments)};Bitmap.prototype.__mistWeakNetworkRetry=true}\n  if(typeof WebAudio!=='undefined'&&!WebAudio.prototype.__mistWeakNetworkRetry&&WebAudio.prototype._onError&&WebAudio.prototype.retry){const failed=WebAudio.prototype._onError;WebAudio.prototype._onError=function(){this.__mistRetryCount=(this.__mistRetryCount||0)+1;if(this.__mistRetryCount<=delays.length){setTimeout(()=>this.retry(),delays[this.__mistRetryCount-1]);window.parent?.postMessage({type:'mist-resource-retry',kind:'audio',attempt:this.__mistRetryCount},'*')}else failed.apply(this,arguments)};WebAudio.prototype.__mistWeakNetworkRetry=true}\n  let sent=false;const ready=()=>{if(sent||typeof SceneManager==='undefined')return;const scene=SceneManager._scene,name=scene?.constructor?.name,isStandard=(typeof Scene_Title!=='undefined'&&scene instanceof Scene_Title)||(typeof Scene_Map!=='undefined'&&scene instanceof Scene_Map)||(typeof Scene_Battle!=='undefined'&&scene instanceof Scene_Battle);const transitional=/^(Scene_Boot|Scene_Loading|Scene_Splash|Scene_SplashScreen|Scene_Error|Scene_Gameover|Scene_Test)$/;if(scene&&typeof scene.isReady==='function'&&scene.isReady()&&(isStandard||(!transitional.test(name)&&name!=='undefined'&&name!=='null'&&!name.includes('Splash')&&!name.includes('Loading')))){sent=true;window.parent?.postMessage({type:'mist-game-ready',scene:name},'*');const token=new URLSearchParams(location.search).get('load');if(token)fetch('/api/load-sessions/'+token,{method:'POST'}).catch(()=>{})}};setInterval(ready,500);\n})();\n`;
 }
+function legacyStringPolyfillCompat() {
+  // mist: 终末的死斗场 (cdd9510d) JsScript75Set(粒子) hook 了 DataManager.loadDataFile：
+  // `if(src.contains('Test_TrpParticles'))` —— String.prototype.contains 是 Firefox 旧别名，
+  // Chromium 从未支持 → 首个 loadDataFile 调用即 TypeError → loadDatabase 中断 → 数据库全空、
+  // 卡 Scene_Boot。补上别名（= includes），对其它游戏无副作用。
+  return `\n;(() => {\n  if(typeof String!=='undefined'&&!String.prototype.contains){String.prototype.contains=String.prototype.includes}\n})();\n`;
+}
 function nwjsGlobalShimCompat(apply) {
   // mist: マグノリアの鎧姫 (d503ac6f) 等 NW.js 打包 MV 游戏：多个插件顶层裸用 Node API →
   // DRS_BoostEngineMV.js: const e=require("fs"),n=require("path")（writeFileSync/unlinkSync/join/cwd/nw.Window）
@@ -1738,6 +1715,75 @@ function fossilStretchCompat(apply) {
   // 覆盖为始终 true：_updateRealScale 用 min(窗口/画布) 保持纵横比缩放，_centerElement 居中——符合"原比例清晰缩放"。
   if(!apply)return '';
   return `\n;(() => { if(window.__mistFossilStretch)return; window.__mistFossilStretch=true;\n  if(typeof Graphics!=='undefined'){ Graphics._defaultStretchMode=function(){return true}; const apply=()=>{ try{ if(Graphics._stretchEnabled!==true)Graphics._stretchEnabled=true; Graphics._updateAllElements(); }catch(e){} }; if(Graphics._canvas){ apply() } else { const mo=new MutationObserver(()=>{ if(Graphics._canvas){ apply(); mo.disconnect() } }); mo.observe(document.body||document.documentElement,{childList:true,subtree:true}); } } })();\n`;
+}
+// mist: ヤレるチケット(ed4734b8) 的 JsScript64Set.js（Thirop ParticleEditor 开发工具）与 76
+// 字节级同一坏块（帮助模板 2 处未闭合字符串）→ 整个插件 SyntaxError。复用同一修复器；
+// 插件本体在三重 isNwjs/test 守卫后惰性，浏览器侧修复不引入行为差。
+async function serveJsScript64SetCompat(req,res,gameRoot,loadSession){
+  const file=path.join(gameRoot,'js','plugins','JsScript64Set.js');
+  const source=await fsp.readFile(file,'utf8').catch(()=>null);
+  if(source===null)return text(res,404,'文件不存在');
+  const stripped=source.charCodeAt(0)===0xFEFF?source.slice(1):source;
+  const output=Buffer.from(fixJsScript76Set(stripped),'utf8');
+  res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});
+  return res.end(output);
+}
+// mist: 终末的死斗场(cdd9510d) 的 JsScript76Set.js 源文件被改坏（2 处未闭合字符串+多余行），
+// 导致整个插件解析失败、Scene_Boot 卡死。运行时修补，不改 NAS。
+async function serveJsScript76SetCompat(req,res,gameRoot,loadSession){
+  const file=path.join(gameRoot,'js','plugins','JsScript76Set.js');
+  const source=await fsp.readFile(file,'utf8').catch(()=>null);
+  if(source===null)return text(res,404,'文件不存在');
+  const output=Buffer.from(fixJsScript76Set(source.replace(/^\uFEFF/,'')),'utf8');
+  res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});
+  return res.end(output);
+}
+// mist: PicturePointColor.js（ピクチャ取色）—— 画像読み込み中の Bitmap（0×0）や空名
+// （bitmap null）で NaN/Infinity 座標 → 現代 Chromium は getImageData(NaN,…) が
+// TypeError "Value is not of type 'long'." → 事件解译器异常 → 场景停止（回想报错）。
+// 修正: 几何/bitmap 守卫返回 -1（ピクチャ外扱い）。读取完成后自动恢复正常取色。
+async function servePicturePointColorCompat(req,res,gameRoot,loadSession){
+  const file=path.join(gameRoot,'js','plugins','PicturePointColor.js');
+  const source=await fsp.readFile(file,'utf8').catch(()=>null);
+  if(source===null)return text(res,404,'文件不存在');
+  const {source:fixed,changed}=fixPicturePointColor(source.replace(/^\uFEFF/,''));
+  if(changed)console.log('[雾灯兼容] PicturePointColor.js 取色几何守卫已注入');
+  const output=Buffer.from(fixed,'utf8');
+  res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':output.length,'Cache-Control':'no-store'});
+  return res.end(output);
+}
+// mist: 读档 null 安全——Game_System.onAfterLoad 用存档里的 _bgmOnSave/_bgsOnSave 恢复播放，
+// 旧档或异常流程写出的存档这两个字段可能是 null/undefined（如全零 system 的手工档），
+// 而 playBgm/playBgs 前两行就会读 bgm.name → TypeError → 读档崩溃、卡死在 Scene_Load。
+// 浏览器侧加前置守卫：无对象视为“无音乐”，停止并清空后返回，其余逻辑不变。
+// mist: 通学痴漢車両 (9900617b) 等 MZ 游戏：插件（如 OnevASSISTANT 的画面尺寸）直接调用
+// StorageManager.saveToLocalFile —— NW.js 专用本地文件 API。浏览器里 fileDirectoryPath 第一行
+// require('path') 同步抛 ReferenceError（插件 .catch() 接不到同步异常）→ 改选项即崩。
+// 浏览器侧把 saveToLocalFile 变为“静默成功”；桌面 NW.js（require 存在）行为完全不变。
+function mzLocalFileWebNoopCompat(source) {
+  const re=/(StorageManager\.saveToLocalFile = function\(saveName, zip\) \{)(\r?\n)(    const dirPath = this\.fileDirectoryPath\(\);)/;
+  if(!re.test(source))return source;
+  return source.replace(re,(m,a,nl,b)=>a+nl+'    if (typeof require !== \"function\") { return Promise.resolve(); } // mist: 浏览器无本地文件系统，静默成功'+nl+b);
+}
+function audioNullSaveCompat(source) {
+  const playBgm=/(AudioManager\.playBgm = function\(bgm, pos\) \{)(\r?\n)(    if \(this\.isCurrentBgm\(bgm\)\) \{)/;
+  const playBgs=/(AudioManager\.playBgs = function\(bgs, pos\) \{)(\r?\n)(    if \(this\.isCurrentBgs\(bgs\)\) \{)/;
+  let output=source;
+  if(playBgm.test(output))output=output.replace(playBgm,(m,a,nl,b)=>a+nl+'    if (!bgm) { this.stopBgm(); this._currentBgm = null; return; } /* mist: null 存档安全 */'+nl+b);
+  if(playBgs.test(output))output=output.replace(playBgs,(m,a,nl,b)=>a+nl+'    if (!bgs) { this.stopBgs(); this._currentBgs = null; return; } /* mist: null 存档安全 */'+nl+b);
+  if(output!==source)console.log('[雾灯兼容] rpg_managers.js 音频 null 存档安全守卫已注入');
+  return output;
+}
+function knsRejectStopGuard(source) {
+  // mist: MZ 1.5+ 核心把「未处理的 Promise 拒绝」当致命错误：onReject → onError → stop() 停主循环 + 全屏报错。
+  // 浏览器平台上，平台型异步失败（存档桥 4xx、弱网、游客只读）会被升级成“启动闪屏冻结黑屏”
+  // （愛と平和の魔法少女ローゼリーフ 案例：knsGlobalInfo 写档被 400 拒 → 游戏停在启动闪屏）。
+  // 仅拦截存档桥标记（.__mistBridge）的拒绝：console.warn、不中止游戏；游戏自身未处理拒绝维持原行为。
+  // 桌面 NW.js 不受影响（加载 NAS 原文，不经此路由注入）。
+  if (!/SceneManager\.onReject\s*=\s*function/.test(source)) return '';
+  if (!source.includes('event.message = event.reason')) return '';
+  if (!/SceneManager\.onError\s*=\s*function[\s\S]{0,600}?this\.stop\(\)/.test(source)) return '';
+  return `\n;(() => { if(!globalThis.SceneManager || SceneManager.__mistRejectGuard) return; SceneManager.__mistRejectGuard = true;\n  const origReject = SceneManager.onReject;\n  SceneManager.onReject = function(event) { try { const r = event && event.reason; if (r && r.__mistBridge) { console.warn('[雾灯兼容] 已拦截存档桥 Promise 拒绝（浏览器平台不中止游戏）:', r && r.message); return; } } catch (e) {} try { origReject.call(this, event); } catch (e) {} };\n})();\n`;
 }
 async function serveCoreWithCompat(req,res,gameRoot,fileName,loadSession,gameId) {
   const file=path.join(gameRoot,'js',fileName),source=await fsp.readFile(file).catch(()=>null);if(source===null)return text(res,404,'文件不存在');
@@ -1876,6 +1922,91 @@ async function serveFile(req,res,root,pathname,cache='public, max-age=3600',load
   const stream=fs.createReadStream(file),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);
 }
 
+// mist: 单个 .ogg → .m4a(AAC) 转码由 m4a-bridge.mjs 提供（写入临时文件后原子改名）。
+// mist: 请求 .m4a 而磁盘无此文件时，若对应 .ogg 存在，则转码（全局串行队列，缓存命中直接返回）。
+// 返回 true 表示已处理响应；false 表示不适用（交给 serveFile 走原 404）。
+async function serveM4aFallback(req,res,root,sub,gameId,loadSession) {
+  if(!/\.m4a$/i.test(sub)) return false;
+  let decoded;
+  try{ decoded=decodeURIComponent(sub.replace(/%(?![\\da-f]{2})/gi,'%25')); }catch{ return false; }
+  const rel = decoded.replace(/^\/+/,'');
+  if(!rel || rel.includes('..')) return false;
+  const oggRel = '/' + rel.replace(/\.m4a$/i,'.ogg');
+  const oggFile = safeJoin(root, oggRel);
+  if(!oggFile) return false;
+  const oggStat = await fsp.stat(oggFile).catch(()=>null);
+  if(!oggStat?.isFile()) return false;
+  const cacheFile = path.join(M4A_CACHE_DIR, gameId, oggRelToCacheRel(rel));
+  let stat = await fsp.stat(cacheFile).catch(()=>null);
+  if(!stat?.isFile()){
+    const task = m4aTranscodeQueue.then(async()=>{
+      const again = await fsp.stat(cacheFile).catch(()=>null);
+      if(again?.isFile()) return;
+      console.log(`[m4a] 转码 ${oggRel} → ${cacheFile}`);
+      await transcodeOggToM4a(oggFile, cacheFile, FFMPEG_BIN);
+    });
+    m4aTranscodeQueue = task.catch(err=>{ console.error('[m4a] 转码失败', err.message); });
+    try{ await task; }catch(err){ console.error('[m4a] 转码失败', err.message); return false; }
+    stat = await fsp.stat(cacheFile).catch(()=>null);
+    if(!stat?.isFile()) return false;
+  }
+  const headers={'Content-Type':'audio/mp4','Cache-Control':'public, max-age=86400','Accept-Ranges':'bytes'};
+  const range=req.headers.range;
+  if(range){
+    const match=/bytes=(\d*)-(\d*)/.exec(range);
+    if(match){ const start=match[1]?Number(match[1]):0,end=match[2]?Math.min(Number(match[2]),stat.size-1):stat.size-1;
+      if(start<=end && start<stat.size){res.writeHead(206,{...headers,'Content-Range':`bytes ${start}-${end}/${stat.size}`,'Content-Length':end-start+1});const stream=fs.createReadStream(cacheFile,{start,end}),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size,start);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);return true;}
+    }
+    res.writeHead(416,{'Content-Range':`bytes */${stat.size}`}); return res.end(),true;
+  }
+  res.writeHead(200,{...headers,'Content-Length':stat.size});
+  if(req.method==='HEAD') return true;
+  const stream=fs.createReadStream(cacheFile),tracker=trackLoadStream(req,res,loadSession,decoded,stat.size);stream.on('data',chunk=>tracker.chunk(chunk.length));stream.on('error',error=>{tracker.fail();if(!res.destroyed)res.destroy(error)});stream.pipe(res);
+  return true;
+}
+
+// mist: 加密音频（.rpgmvo）在移动端的 m4a 兜底。
+// 手机 MV 的 audioFileExt() 返回 '.m4a'，经 Decrypter.extToEncryptExt 变成 '.rpgmvm' 请求；
+// 发行包通常只有 '.rpgmvo'（加密 ogg），没有 '.rpgmvm' → 404 静音。
+// 这里把 .rpgmvo 解密 → 转码为 AAC(m4a) → 按同款旧式格式重新加密返回，客户端解密后即可播放。
+async function serveEncryptedAudioM4a(req,res,root,sub,game,loadSession){
+  if(!/\.rpgmvm$/i.test(sub)) return false;
+  let decoded;
+  try{ decoded=decodeURIComponent(sub.replace(/%(?![\da-f]{2})/gi,'%25')); }catch{ return false; }
+  const rel=decoded.replace(/^\/+/,'');
+  if(!rel||rel.includes('..')) return false;
+  const srcFile=safeJoin(root,'/'+rel.replace(/\.rpgmvm$/i,'.rpgmvo'));
+  if(!srcFile) return false;
+  const srcStat=await fsp.stat(srcFile).catch(()=>null);
+  if(!srcStat?.isFile()) return false;
+  let key=await loadEncryptionKey(root);
+  if(!key){ const keyRoot=await resourceRootFor(game,'/data/System.json',root); if(keyRoot&&keyRoot!==root) key=await loadEncryptionKey(keyRoot); }
+  if(!key){ console.error('[m4a] 加密音频缺少 encryptionKey，无法转码:',rel); return false; }
+  const cacheFile=path.join(M4A_CACHE_DIR,game.id,rel.replace(/\.rpgmvm$/i,'.m4a'));
+  let stat=await fsp.stat(cacheFile).catch(()=>null);
+  if(!stat?.isFile()){
+    const task=m4aTranscodeQueue.then(async()=>{
+      const again=await fsp.stat(cacheFile).catch(()=>null);
+      if(again?.isFile()) return;
+      const encrypted=await fsp.readFile(srcFile);
+      const plain=decryptLegacyMv(encrypted,key);
+      if(!plain) throw new Error('MV 加密格式不匹配（仅支持旧式固定头格式）');
+      console.log(`[m4a] 解密并转码加密音频 ${rel}`);
+      await transcodeOggBufferToM4a(plain,cacheFile,FFMPEG_BIN);
+    });
+    m4aTranscodeQueue=task.catch(err=>{ console.error('[m4a] 加密音频转码失败',err.message); });
+    try{ await task; }catch(err){ console.error('[m4a] 加密音频转码失败',err.message); return false; }
+    stat=await fsp.stat(cacheFile).catch(()=>null);
+    if(!stat?.isFile()) return false;
+  }
+  const plainM4a=await fsp.readFile(cacheFile);
+  const body=encryptLegacyMv(plainM4a,key);
+  res.writeHead(200,{'Content-Type':'audio/mp4','Content-Length':body.length,'Cache-Control':'public, max-age=86400'});
+  if(req.method==='HEAD') return true;
+  res.end(body);
+  return true;
+}
+
 const requestHandler=async(req,res)=>{
   try{
     const rawPath=String(req.url||'').split('?')[0];if(rawPath.startsWith('/api/rgss/')&&/(?:^|\/)(?:\.\.|%2e%2e)(?:\/|%2f|$)/i.test(rawPath))return text(res,400,'路径无效');
@@ -1883,9 +2014,9 @@ const requestHandler=async(req,res)=>{
     const secureRedirect=buildKrkrHttpsRedirect({encrypted:Boolean(req.socket.encrypted),forwardedProto:req.headers['x-forwarded-proto'],forwardedHost:req.headers['x-forwarded-host']||req.headers.host,trustForwardedHeaders:Boolean(config.proxy?.trustForwardedHeaders),url,httpsConfig:config.https,isKrkrGame:id=>games.some(game=>game.id===id&&game.type==='game'&&game.engine==='krkr2')});
     if(secureRedirect){res.writeHead(307,{Location:secureRedirect,'Cache-Control':'no-store'});return res.end()}
     if(p==='/api/auth/registration'&&req.method==='GET')return json(res,200,{mode:settings.registration.mode});
-    if(p==='/api/auth/login'&&req.method==='POST'){const body=await readBody(req),username=String(body.username||'').trim();if(username===authConfig().adminUsername&&passwordValid(body.password))return sendAuth(res,{username,role:'admin'});const account=users.accounts.find(x=>x.usernameKey===usernameKey(username)&&x.status!=='pending');if(!account||!accountPasswordValid(account,body.password))return json(res,401,{error:'账号或密码错误'});return sendAuth(res,{id:account.id,username:account.username,role:'user'})}
+    if(p==='/api/auth/login'&&req.method==='POST'){const body=await readBody(req),username=String(body.username||'').trim();const lk=loginGuardKey('login',username);if(loginRateLimited(res,lk))return;if(username===authConfig().adminUsername&&passwordValid(body.password)){clearLoginFailures(lk);return sendAuth(res,{username,role:'admin'})}const account=users.accounts.find(x=>x.usernameKey===usernameKey(username)&&x.status!=='pending');if(!account||!accountPasswordValid(account,body.password)){noteLoginFailure(lk);return json(res,401,{error:'账号或密码错误'})}clearLoginFailures(lk);return sendAuth(res,{id:account.id,username:account.username,role:'user'})}
     if(p==='/api/auth/register'&&req.method==='POST'){const body=await readBody(req),username=String(body.username||'').trim(),password=String(body.password||'');if(settings.registration.mode==='closed')return json(res,403,{error:'注册已关闭'});if(!/^[\p{L}\p{N}_-]{2,32}$/u.test(username))return json(res,400,{error:'用户名需为 2 到 32 个中文、字母、数字、下划线或短横线'});if(password.length<4||password.length>128)return json(res,400,{error:'密码长度需为 4 到 128 个字符'});const key=usernameKey(username);if(key===usernameKey(authConfig().adminUsername)||users.accounts.some(x=>x.usernameKey===key))return json(res,409,{error:'用户名已存在'});const salt=crypto.randomBytes(16).toString('hex'),account={id:crypto.randomUUID(),username,usernameKey:key,passwordSalt:salt,passwordHash:crypto.scryptSync(password,salt,64).toString('hex'),createdAt:new Date().toISOString()};if(settings.registration.mode==='approval'){account.status='pending';users.accounts.push(account);await saveUsers();return json(res,202,{pending:true,message:'注册申请已提交，请等待管理员审核'})}users.accounts.push(account);await saveUsers();return sendAuth(res,{id:account.id,username,role:'user'},201)}
-    if(p==='/api/auth/guest'&&req.method==='POST'){const body=await readBody(req);if(!guestPasswordValid(body.password))return json(res,401,{error:'游客访问密码错误'});return sendAuth(res,{username:'guest',role:'guest'})}
+    if(p==='/api/auth/guest'&&req.method==='POST'){const body=await readBody(req);const gk=loginGuardKey('guest','shared');if(loginRateLimited(res,gk))return;if(!guestPasswordValid(body.password)){noteLoginFailure(gk);return json(res,401,{error:'游客访问密码错误'})}clearLoginFailures(gk);return sendAuth(res,{username:'guest',role:'guest'})}
     if(p==='/api/auth/logout'&&req.method==='POST'){res.writeHead(200,{'Content-Type':'application/json; charset=utf-8','Set-Cookie':sessionCookie('',0)});return res.end('{"ok":true}')}
     const user=AUTH_ENABLED?currentUser(req):{username:'test-admin',role:'admin'};
     if(p==='/api/auth/me'){if(!user)return json(res,401,{error:'未登录'});return json(res,200,{user:capabilities(user)})}
@@ -1985,7 +2116,7 @@ const requestHandler=async(req,res)=>{
     m=p.match(/^\/api\/flower-text-list\/([^/]+)$/);if(m&&req.method==='GET'){
       const game=games.find(g=>g.id===m[1]);if(!game)return json(res,404,{error:'游戏不存在'});const root=await gameRootFor(game),textDir=path.join(root,'text');const entries=await fsp.readdir(textDir).catch(()=>[]);return json(res,200,entries.filter(n=>n.endsWith('.csv')));
     }
-if(p==='/api/mv-prosave-unwrap'&&req.method==='POST'){const raw=await readRawBody(req);const prefix='@@__FMOO_PROSAVE__@@',bodyText=raw.toString('utf8');if(!bodyText.startsWith(prefix))return text(res,400,'不是 ProSave 格式');try{const json=zlib.inflateRawSync(Buffer.from(bodyText.slice(prefix.length),'base64'));res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Content-Length':json.length,'Cache-Control':'no-store'});return res.end(json)}catch(e){return text(res,400,'ProSave 解压失败')}}
+    if(p==='/api/mv-prosave-unwrap'&&req.method==='POST'){const raw=await readRawBody(req);const prefix='@@__FMOO_PROSAVE__@@',bodyText=raw.toString('utf8');if(!bodyText.startsWith(prefix))return text(res,400,'不是 ProSave 格式');try{const json=zlib.inflateRawSync(Buffer.from(bodyText.slice(prefix.length),'base64'));res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Content-Length':json.length,'Cache-Control':'no-store'});return res.end(json)}catch(e){return text(res,400,'ProSave 解压失败')}}
     m=p.match(/^\/api\/game-saves\/([^/]+)(?:\/([^/]+))?$/); if(m){
       const game=games.find(g=>g.id===m[1]);if(!game)return json(res,404,{error:'游戏不存在'});const root=await gameRootFor(game),name=m[2]?decodeURIComponent(m[2]):null;
       if(name&&!SAVE_NAME.test(name))return json(res,400,{error:'存档名称无效'});
@@ -2077,7 +2208,8 @@ if(p==='/api/mv-prosave-unwrap'&&req.method==='POST'){const raw=await readRawBod
     m=p.match(/^\/krkr-runtime\/([^/]+)(\/.*)?$/);if(m){
       const game=games.find(g=>g.id===m[1]&&g.type==='game'&&g.engine==='krkr2');if(!game)return text(res,404,'KRKR 游戏不存在');
       const sub=m[2]||'/';
-      if(sub==='/' ){res.writeHead(302,{Location:`/krkr-runtime/${game.id}/index.html?game=${encodeURIComponent(`/api/krkr/${game.id}/game.zip`)}&entry=data.xp3&space=${encodeURIComponent(game.id)}`,'Cache-Control':'no-store',...krkrIsolation});return res.end()}
+      if(sub==='/' ){res.writeHead(302,{Location:`/krkr-runtime/${game.id}/index.html?game=${encodeURIComponent(`/api/krkr/${game.id}/game.zip`)}&entry=data.xp3&space=${encodeURIComponent(game.id)}${(await (async()=>{try{const kroot=await resolveSource(game.sourcePath);let kb=0;for(const f of(game.xp3Files||[])){const st=await fsp.stat(path.join(kroot,f)).catch(()=>null);if(st)kb+=st.size}return kb}catch{return 0}})())>314572800?'&loadMode=lazy':''}`,'Cache-Control':'no-store',...krkrIsolation});return res.end()}
+      if(sub==='/index.html'){const src=await fsp.readFile(path.join(KRKR_RUNTIME_DIR,'index.html'),'utf8').catch(()=>null);if(src!==null){const manifests=Object.fromEntries(Object.entries(config.krkrBundledSaveFiles||{}).map(([id,files])=>[id,{version:'config-v2',dir:((config.krkrSaveDirs||{})[id]||undefined),files:Object.entries(files||{}).map(([name,size])=>({name,size:Number(size)}))}]));const script=`<script>window.__mistBundledSaveManifests=${JSON.stringify(manifests)};window.__mistKrkrSaveDirs=${JSON.stringify(Object.values(config.krkrSaveDirs||{}))};</script>`;const injected=src.includes('</head>')?src.replace('</head>',script+'</head>'):script+src;const body=Buffer.from(injected);res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Content-Length':body.length,'Cache-Control':'no-store',...krkrIsolation});return res.end(body)}}
       return await serveFile(req,res,KRKR_RUNTIME_DIR,sub,'no-store',null,krkrIsolation,true);
     }
     m=p.match(/^\/games\/([^/]+)(\/.*)?$/); if(m){
@@ -2086,25 +2218,28 @@ if(p==='/api/mv-prosave-unwrap'&&req.method==='POST'){const raw=await readRawBod
       if(game.engine==='krkr2'){const sub=m[2]||'/';if(sub==='/' ){res.writeHead(302,{Location:`/krkr-runtime/${game.id}/`,'Cache-Control':'no-store'});return res.end()}return text(res,404,'KRKR 资源由浏览器运行时提供')}
       const baseRoot=await gameRootFor(game);let sub=m[2]||'/';try{const dec=decodeURIComponent(sub);if(dec!==sub&&!/[\\]|(^|\/)\.\.(\/|$)/.test(dec))sub=dec}catch{}sub=sub.replace(/^\/js\/plugins\/\.mistv\/[^/]+\//,'/js/plugins/');const root=await resourceRootFor(game,sub,baseRoot),loadSession=requestLoadSession(req,m[1]);
       if(await isGodotWeb(baseRoot)){const red=godotWebHttpsRedirect({req,url,httpsConfig:config.https});if(red){res.writeHead(302,{Location:red,'Cache-Control':'no-store'});return res.end()}return await serveGodotWeb(req,res,{serveFile,text,json},game,baseRoot,sub,loadSession,m[1])}
+      if(await isGameCreatorWeb(baseRoot)){const gcres=await serveGameCreatorSave(req,res,{serveFile,text,json},baseRoot,sub);if(gcres!==undefined)return gcres}
       if(sub.startsWith('/@mist/')){const nm=sub.slice(7);if(!nm||nm.includes('..')||nm.includes('/')||nm.includes(String.fromCharCode(92)))return text(res,404,'资源不存在');return await serveFile(req,res,path.join(DATA_DIR,'mist-media',m[1]),'/'+nm,'public, max-age=86400')}if(url.searchParams.get('mistprobe')==='1'){const probeFile=safeJoin(root,sub),probeStat=probeFile?await fsp.stat(probeFile).catch(()=>null):null;res.writeHead(probeStat?.isFile()?200:404,{'Content-Type':'text/plain; charset=utf-8','Content-Length':0,'Cache-Control':'no-store'});return res.end()}if(sub==='/'||sub==='/index.html')return await serveGameIndex(res,baseRoot,m[1]);
-      if(sub==='/js/main.js')return await serveMainCompat(req,res,root,game.id,loadSession);if(sub==='/js/plugins.js')return await servePluginListCompat(req,res,root,loadSession,game.id);if(sub==='/js/plugins/TS_CommonSave.js')return await serveTSCommonSaveCompat(req,res,root,loadSession);if(drsBoost&&sub==='/js/plugins/DRS_BoostEngine.js')return await serveDrsBoostEngineCompat(req,res,root,game.id,loadSession);if(nwjs&&sub==='/js/plugins/DRS_BoostEngineMV.js')return await serveDrsBoostEngineCompat(req,res,root,game.id,loadSession,'DRS_BoostEngineMV.js');if(hiroka&&new RegExp(`^/js/plugins/(?:${HIROKA_PLUGIN_DIR}/)?(?:PluginUtils|AsyncLoadImage|AdvExtention|FontDictionary)\\.js$`).test(sub))return await serveHirokaPluginCompat(req,res,root,game.id,path.basename(sub,'.js'),loadSession);if(/^\/js\/plugins\/(?:Text2Frame|del_Text2Frame|del_CBR_LoadAllMapFile)\.js$/.test(sub))return await serveText2FrameCompat(req,res,root,path.basename(sub,'.js'),loadSession);if(sub==='/js/plugins/CommonSave.js')return await serveCommonSaveCompat(req,res,root,loadSession);if(/^\/js\/plugins\/(?:TS_ReplayMode|TS_Decode)\.js$/.test(sub))return await serveScenarioPluginCompat(req,res,root,path.basename(sub,'.js'),loadSession);if(/^\/js\/plugins\/(?:TitleExtra|CGGallery|EventGallery|SubFolderPicture)\.js$/.test(sub))return await serveGalleryUnlockCompat(req,res,root,game.id,path.basename(sub,'.js'),loadSession);if(sub==='/js/plugins/CsvAutoLoader.js')return await serveCsvAutoLoaderCompat(req,res,root,loadSession);if(sub==='/js/plugins/mtool_translator.js')return await serveMtoolFastCompat(req,res,root,loadSession);if(sub==='/lng.txt'){const lngSrc=await fsp.readFile(path.join(root,'..','lng.txt')).catch(()=>null)||await fsp.readFile(path.join(root,'lng.txt')).catch(()=>null);if(!lngSrc)return text(res,404,'文件不存在');res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Content-Length':lngSrc.length,'Cache-Control':'no-store'});return res.end(lngSrc)}if(sub==='/js/plugins/JsScript76Set.js')return await serveJsScript76SetCompat(req,res,root,loadSession);if(sub==='/js/plugins/JsScript64Set.js')return await serveJsScript64SetCompat(req,res,root,loadSession);if(sub==='/js/plugins/PicturePointColor.js')return await servePicturePointColorCompat(req,res,root,loadSession);if(sub==='/js/plugins/SaveSlotCustom.js')return await serveSaveSlotCustomCompat(req,res,root,loadSession);if(sub==='/js/plugins/DRS_AllDataExtractor.js')return await serveDevExtractorCompat(req,res,root,loadSession);if(sub==='/js/plugins/Movie.js')return await serveMovieFPluginCompat(req,res,root,loadSession);if(sub==='/js/plugins/Sakura_MapNameExtend.js')return await serveSakuraMapNameCompat(req,res,root,loadSession);if(sub==='/js/plugins/SoR_DataNoteExtension_MZ.js')return await serveSoRDataNoteCompat(req,res,root,loadSession);if(sub==='/js/plugins/MoviePicture.js')return await serveMoviePictureCompat(req,res,root,loadSession);if(sub==='/js/plugins/Ayatam_AdvancedCharacterGraphics.js')return await serveAyatamCompat(req,res,root,baseRoot,loadSession);if(sub==='/js/plugins/enc_lv2d.js')return await serveEncLv2dCompat(req,res,root,loadSession);if(itanki&&(sub==='/js/plugins/DKTools.js'||sub==='/js/plugins/DKTools.v5.js'))return await serveItankiDKToolsCompat(req,res,root,sub,loadSession);if(itanki&&sub==='/js/plugins/live2d/cubism4ForMZ.js')return await serveItankiCubismCompat(req,res,root,loadSession);if(sub==='/js/plugins/FlowerCore.js'&&flowerCore)return await serveFlowerCoreCompat(req,res,root,loadSession);if(sub==='/js/plugins/Wataridori_AddFileSystem.js'&&wataridori)return await serveWataridoriCompat(req,res,root,loadSession);if(sub==='/js/plugins/Torigoya_Achievement2.js'&&wataridori)return await serveTorigoyaAchievementCompat(req,res,root,loadSession);if(sub==='/js/plugins/NekoGakuen_SteamworksAPI.js'&&steamworks)return await serveSteamworksCompat(req,res,root,loadSession);if(sub==='/js/plugins/Ramza_PreTitleSplash_MZ.js')return await serveRamzaSplashCompat(req,res,root,loadSession);if(sub==='/js/plugins/Chimaki_Lang.js')return await serveChimakiLangCompat(req,res,root,loadSession);if(sub==='/js/plugins/villaA_AnimationTitleButtonFilter1.js')return await serveVillaAAnimationTitleCompat(req,res,root,loadSession);if(sub==='/js/plugins/CGMZ_SplashScreen.js')return await serveCycloneSplashCompat(req,res,root,loadSession);if(sub==='/js/plugins/stwv_allDataFlag.js')return await serveStwvAllDataFlagCompat(req,res,root,loadSession);if(sub==='/data/ExternMessage_en.csv'&&externMessage)return await serveExternMessageCsvCompat(req,res,root,loadSession);if(sub==='/data/CommonEvents.json')return await serveCommonEventsCompat(req,res,root,loadSession);if(sub==='/js/rpg_core.js'||sub==='/js/rmmz_core.js')return await serveCoreWithCompat(req,res,root,path.basename(sub),loadSession,game.id);if(hiroka&&/\.(?:png_?|ogg_?)$/i.test(sub)){const r=await serveHirokaEncryptedCompat(req,res,root,sub,loadSession);if(r!==null)return r}if(eli){const r=await serveEliPictureCompat(req,res,root,sub,loadSession);if(r!==null)return r}if(itanki){const r=await serveItankiStampCompat(req,res,sub,loadSession);if(r!==null)return r;const r2=await serveItankiLocaleCompat(req,res,root,sub,loadSession);if(r2!==null)return r2}if(sub.startsWith('/img/')){const at=await serveAtlasCompat(req,res,root,sub);if(at!==null)return at;const r=await serveImageTextureCompat(req,res,root,sub);if(r!==null)return r;const r2=await serveMissingImageFallback(req,res,root,sub);if(r2!==null)return r2}if(/\.m4a$/i.test(sub)&&await serveM4aFallback(req,res,root,sub,game.id,loadSession))return;if(/\.rpgmvm$/i.test(sub)&&await serveEncryptedAudioM4a(req,res,root,sub,game,loadSession))return;if(/^\/js\/plugins\/.+\.js$/i.test(sub)){const r=await servePluginMarkerStripCompat(req,res,root,sub,loadSession);if(r!==null)return r}return await serveFile(req,res,root,sub,'public, max-age=86400',loadSession);
+      if(sub==='/js/main.js')return await serveMainCompat(req,res,root,game.id,loadSession);if(sub==='/js/plugins.js')return await servePluginListCompat(req,res,root,loadSession,game.id);if(sub==='/js/plugins/TS_CommonSave.js')return await serveTSCommonSaveCompat(req,res,root,loadSession);if(drsBoost&&sub==='/js/plugins/DRS_BoostEngine.js')return await serveDrsBoostEngineCompat(req,res,root,game.id,loadSession);if(nwjs&&sub==='/js/plugins/DRS_BoostEngineMV.js')return await serveDrsBoostEngineCompat(req,res,root,game.id,loadSession,'DRS_BoostEngineMV.js');if(hiroka&&new RegExp(`^/js/plugins/(?:${HIROKA_PLUGIN_DIR}/)?(?:PluginUtils|AsyncLoadImage|AdvExtention|FontDictionary)\\.js$`).test(sub))return await serveHirokaPluginCompat(req,res,root,game.id,path.basename(sub,'.js'),loadSession);if(/^\/js\/plugins\/(?:Text2Frame|del_Text2Frame|del_CBR_LoadAllMapFile)\.js$/.test(sub))return await serveText2FrameCompat(req,res,root,path.basename(sub,'.js'),loadSession);if(sub==='/js/plugins/CommonSave.js')return await serveCommonSaveCompat(req,res,root,loadSession);if(/^\/js\/plugins\/(?:TS_ReplayMode|TS_Decode)\.js$/.test(sub))return await serveScenarioPluginCompat(req,res,root,path.basename(sub,'.js'),loadSession);if(/^\/js\/plugins\/(?:TitleExtra|CGGallery|EventGallery|SubFolderPicture)\.js$/.test(sub))return await serveGalleryUnlockCompat(req,res,root,game.id,path.basename(sub,'.js'),loadSession);if(sub==='/js/plugins/CsvAutoLoader.js')return await serveCsvAutoLoaderCompat(req,res,root,loadSession);if(sub==='/js/plugins/mtool_translator.js')return await serveMtoolFastCompat(req,res,root,loadSession);if(sub==='/lng.txt'){const lngSrc=await fsp.readFile(path.join(root,'..','lng.txt')).catch(()=>null)||await fsp.readFile(path.join(root,'lng.txt')).catch(()=>null);if(!lngSrc)return text(res,404,'文件不存在');res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Content-Length':lngSrc.length,'Cache-Control':'no-store'});return res.end(lngSrc)}if(sub==='/js/plugins/JsScript76Set.js')return await serveJsScript76SetCompat(req,res,root,loadSession);if(sub==='/js/plugins/JsScript64Set.js')return await serveJsScript64SetCompat(req,res,root,loadSession);if(sub==='/js/plugins/PicturePointColor.js')return await servePicturePointColorCompat(req,res,root,loadSession);if(sub==='/js/plugins/SaveSlotCustom.js')return await serveSaveSlotCustomCompat(req,res,root,loadSession);if(sub==='/js/plugins/DRS_AllDataExtractor.js')return await serveDevExtractorCompat(req,res,root,loadSession);if(sub==='/js/plugins/Movie.js')return await serveMovieFPluginCompat(req,res,root,loadSession);if(sub==='/js/plugins/Sakura_MapNameExtend.js')return await serveSakuraMapNameCompat(req,res,root,loadSession);if(sub==='/js/plugins/SoR_DataNoteExtension_MZ.js')return await serveSoRDataNoteCompat(req,res,root,loadSession);if(sub==='/js/plugins/MoviePicture.js')return await serveMoviePictureCompat(req,res,root,loadSession);if(sub==='/js/plugins/Ayatam_AdvancedCharacterGraphics.js')return await serveAyatamCompat(req,res,root,baseRoot,loadSession);if(sub==='/js/plugins/enc_lv2d.js')return await serveEncLv2dCompat(req,res,root,loadSession);if(itanki&&(sub==='/js/plugins/DKTools.js'||sub==='/js/plugins/DKTools.v5.js'))return await serveItankiDKToolsCompat(req,res,root,sub,loadSession);if(itanki&&sub==='/js/plugins/live2d/cubism4ForMZ.js')return await serveItankiCubismCompat(req,res,root,loadSession);if(sub==='/js/plugins/FlowerCore.js'&&flowerCore)return await serveFlowerCoreCompat(req,res,root,loadSession);if(sub==='/js/plugins/Wataridori_AddFileSystem.js'&&wataridori)return await serveWataridoriCompat(req,res,root,loadSession);if(sub==='/js/plugins/Torigoya_Achievement2.js'&&wataridori)return await serveTorigoyaAchievementCompat(req,res,root,loadSession);if(sub==='/js/plugins/NekoGakuen_SteamworksAPI.js'&&steamworks)return await serveSteamworksCompat(req,res,root,loadSession);if(sub==='/js/plugins/Ramza_PreTitleSplash_MZ.js')return await serveRamzaSplashCompat(req,res,root,loadSession);if(sub==='/js/plugins/Chimaki_Lang.js')return await serveChimakiLangCompat(req,res,root,loadSession);if(sub==='/js/plugins/villaA_AnimationTitleButtonFilter1.js')return await serveVillaAAnimationTitleCompat(req,res,root,loadSession);if(sub==='/js/plugins/CGMZ_SplashScreen.js')return await serveCycloneSplashCompat(req,res,root,loadSession);if(sub==='/js/plugins/stwv_allDataFlag.js')return await serveStwvAllDataFlagCompat(req,res,root,loadSession);if(sub==='/data/ExternMessage_en.csv'&&externMessage)return await serveExternMessageCsvCompat(req,res,root,loadSession);if(sub==='/data/CommonEvents.json')return await serveCommonEventsCompat(req,res,root,loadSession);if(sub==='/js/rpg_core.js'||sub==='/js/rmmz_core.js')return await serveCoreWithCompat(req,res,root,path.basename(sub),loadSession,game.id);if(hiroka&&/\.(?:png_?|ogg_?)$/i.test(sub)){const r=await serveHirokaEncryptedCompat(req,res,root,sub,loadSession,game.id);if(r!==null)return r}if(eli){const r=await serveEliPictureCompat(req,res,root,sub,loadSession);if(r!==null)return r}if(itanki){const r=await serveItankiStampCompat(req,res,sub,loadSession);if(r!==null)return r;const r2=await serveItankiLocaleCompat(req,res,root,sub,loadSession);if(r2!==null)return r2}if(sub.startsWith('/img/')){const at=await serveAtlasCompat(req,res,root,sub);if(at!==null)return at;const r=await serveImageTextureCompat(req,res,root,sub);if(r!==null)return r;const r2=await serveMissingImageFallback(req,res,root,sub);if(r2!==null)return r2}if(/\.m4a$/i.test(sub)&&await serveM4aFallback(req,res,root,sub,game.id,loadSession))return;if(/\.rpgmvm$/i.test(sub)&&await serveEncryptedAudioM4a(req,res,root,sub,game,loadSession))return;if(/^\/js\/plugins\/.+\.js$/i.test(sub)){const r=await servePluginMarkerStripCompat(req,res,root,sub,loadSession);if(r!==null)return r}return await serveFile(req,res,root,sub,'public, max-age=86400',loadSession);
     }
     if(p==='/player.html'&&url.searchParams.get('game')){const game=games.find(g=>g.id===url.searchParams.get('game'));if(game?.engine==='krkr2')return await serveFile(req,res,PUBLIC_DIR,p,'no-cache',null,krkrIsolation);if(game&&game.type==='game'){const groot=await gameRootFor(game).catch(()=>null);if(groot&&await isGodotWeb(groot)){const red=godotWebHttpsRedirect({req,url,httpsConfig:config.https});if(red){res.writeHead(302,{Location:red,'Cache-Control':'no-store'});return res.end()}}}}
     if(p==='/config.js') return text(res,200,`window.SITE_CONFIG=${JSON.stringify({title:config.siteTitle})};`);
     if(p==='/krkr-runtime/index.html'||p.endsWith('/krkr-runtime/index.html')){
       const file=path.join(KRKR_RUNTIME_DIR,'index.html'),source=await fsp.readFile(file,'utf8').catch(()=>null);
       if(source!==null){
-        const manifests=Object.fromEntries(Object.entries(config.krkrBundledSaveFiles||{}).map(([id,files])=>[id,{version:'config-v1',files:Object.entries(files||{}).map(([name,size])=>({name,size:Number(size)}))}]));
-        const script=`<script>window.__mistBundledSaveManifests=${JSON.stringify(manifests)};</script>`;
+        const manifests=Object.fromEntries(Object.entries(config.krkrBundledSaveFiles||{}).map(([id,files])=>[id,{version:'config-v2',dir:((config.krkrSaveDirs||{})[id]||undefined),files:Object.entries(files||{}).map(([name,size])=>({name,size:Number(size)}))}]));
+        const script=`<script>window.__mistBundledSaveManifests=${JSON.stringify(manifests)};window.__mistKrkrSaveDirs=${JSON.stringify(Object.values(config.krkrSaveDirs||{}))};</script>`;
         const injected=source.includes('</head>')?source.replace('</head>',script+'</head>'):script+source;
         const body=Buffer.from(injected);res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Content-Length':body.length,'Cache-Control':'no-store',...krkrIsolation});return res.end(body);
       }
     }
     if(p.startsWith('/krkr-runtime/'))return await serveFile(req,res,KRKR_RUNTIME_DIR,p.slice('/krkr-runtime'.length)||'/','no-store',null,{...krkrIsolation,...(p.endsWith('/sw.js')?{'Service-Worker-Allowed':'/'}:{})},true);
     return await serveFile(req,res,PUBLIC_DIR,p==='/'?'/index.html':p,'no-cache');
-  }catch(error){ console.error(error); json(res,error.status||500,{error:error.message||'服务器错误',...(error.code?{code:error.code}:{}),...(error.launchers?{launchers:error.launchers}:{})}); }
+  }catch(error){ console.error(error); if(res.headersSent){try{res.end()}catch{}}else{json(res,error.status||500,{error:error.message||'服务器错误',...(error.code?{code:error.code}:{}),...(error.launchers?{launchers:error.launchers}:{})});} }
 };
 
+process.on('uncaughtException',e=>{try{console.error('[雾灯] 未捕获异常（服务继续运行）',e)}catch{}});
+process.on('unhandledRejection',e=>{try{console.error('[雾灯] 未处理的 Promise 拒绝（服务继续运行）',e)}catch{}});
 const server=http.createServer(requestHandler);
 server.requestTimeout=0;
 server.timeout=0;
