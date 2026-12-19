@@ -33,6 +33,7 @@ import { isGodotWeb, serveGodotWeb, godotWebHttpsRedirect } from './godot-web-co
 import { isGameCreatorWeb, gcSaveBridgeScript, serveGameCreatorSave } from './gamecreator-compat.mjs';
 import { findElectronWebRoot, loadExternalPatch, resolveExternalPatchHit, encryptPatchBuffer, externalPatchIndexScript, clearExternalPatchCache, loadElectronSaves, writeElectronFileSave, removeElectronFileSave, writeElectronKvSave, electronSaveBridgeScript, ELECTRON_FILE_KEY_RE } from './electron-patch-compat.mjs';
 import { detectAsarWebRoot, loadAsarArchive, lookupAsarEntry, readAsarEntryBuffer, readAsarTitle, findAsarCoverCandidates, serveAsarEntry, clearAsarCache } from './electron-asar.mjs';
+import { RENPY_ENGINE, RENPY_SAVE_NAME_RE, detectRenpyProject, findRenpyCoverCandidates, serveRenpyGameAsset, buildRenpyGameZip, listRenpySaves, readRenpySaveFile, writeRenpySaveFile, removeRenpySaveFile, renderRenpyIndexHtml, clearRenpyCache } from './renpy-adapter.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_FILE = process.env.RPG_CONFIG ? path.resolve(process.env.RPG_CONFIG) : path.join(ROOT, 'config.json');
@@ -169,9 +170,9 @@ const ADMIN_ROUTES=[['GET',/^\/api\/(browse|jobs|game-launchers|translation-cand
 const MIME = {
   '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8',
   '.json':'application/json; charset=utf-8','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.avif':'image/avif',
-  '.gif':'image/gif','.svg':'image/svg+xml','.ico':'image/x-icon','.woff':'font/woff','.woff2':'font/woff2',
-  '.ttf':'font/ttf','.otf':'font/otf','.ogg':'audio/ogg','.m4a':'audio/mp4','.mp3':'audio/mpeg','.wav':'audio/wav',
-  '.webm':'video/webm','.mp4':'video/mp4','.wasm':'application/wasm','.zip':'application/octet-stream','.xp3':'application/octet-stream','.efkefc':'application/octet-stream','.rpgmvp':'application/octet-stream',
+  '.gif':'image/gif','.bmp':'image/bmp','.svg':'image/svg+xml','.ico':'image/x-icon','.woff':'font/woff','.woff2':'font/woff2',
+  '.ttf':'font/ttf','.otf':'font/otf','.ogg':'audio/ogg','.opus':'audio/ogg','.flac':'audio/flac','.m4a':'audio/mp4','.mp3':'audio/mpeg','.wav':'audio/wav',
+  '.webm':'video/webm','.mp4':'video/mp4','.m4v':'video/mp4','.ogv':'video/ogg','.mpeg':'video/mpeg','.mpg':'video/mpeg','.mov':'video/quicktime','.wasm':'application/wasm','.zip':'application/octet-stream','.xp3':'application/octet-stream','.efkefc':'application/octet-stream','.rpgmvp':'application/octet-stream',
   '.rpgmvo':'application/octet-stream','.rpgmvm':'application/octet-stream'
 };
 // mist: RPG Maker MV 的 AudioManager.audioFileExt 在移动端（isMobileDevice）一律返回 '.m4a'；
@@ -181,6 +182,10 @@ const M4A_CACHE_DIR = path.join(DATA_DIR, 'audio-m4a');
 const IMG_WEBP_CACHE_DIR = path.join(DATA_DIR, 'img-webp');
 const DOWNSCALE_CACHE_DIR = path.join(DATA_DIR, 'img-downscale');
 const COVER_THUMB_DIR = path.join(DATA_DIR, 'cover-thumbs');
+const RENPY_RUNTIME_DIR = path.join(DATA_DIR, 'renpy-runtime', 'web');
+const RENPY_ENGINE_DIR = path.join(DATA_DIR, 'renpy-runtime', 'engine');
+const RENPY_CACHE_DIR = path.join(DATA_DIR, 'renpy-cache');
+const RENPY_OVERLAY_DIR = path.join(DATA_DIR, 'renpy-overlays');
 const IMAGE_WEBP = config.imageWebp || null;
 function imageWebpFor(gameId) {
   const c = IMAGE_WEBP; if (!c || !c.enabled) return null;
@@ -734,8 +739,20 @@ async function detectGameProject(source) {
   if(await isGodotWeb(source))return {kind:'godotweb',webRoot:'.'};
   try{return {kind:'web',webRoot:await detectGameRoot(source)}}catch(error){
     const asar=await detectAsarWebRoot(source);if(asar)return {kind:'asar',engine:'electron-asar',webRoot:asar.webRootRel,asarFile:asar.asarRel,archive:asar.archive};
-    const krkr=await detectKrkrProject(source);if(krkr)return {kind:'krkr',...krkr,webRoot:source};throw error
+    const krkr=await detectKrkrProject(source);if(krkr)return {kind:'krkr',...krkr,webRoot:source};
+    const renpy=await detectRenpyProject(source);if(renpy)return {...renpy,webRoot:source};
+    throw error
   }
+}
+async function renpyOverlayDirFor(game) {
+  if (!game) return null;
+  const candidates = [path.join(RENPY_OVERLAY_DIR, game.id)];
+  if (game.sourcePath) candidates.push(path.join(RENPY_OVERLAY_DIR, 'by-name', path.basename(game.sourcePath)));
+  for (const dir of candidates) {
+    const st = await fsp.stat(path.join(dir, 'game')).catch(() => null);
+    if (st?.isDirectory()) return dir;
+  }
+  return null;
 }
 function launcherLabel(file){const name=path.basename(file,'.exe'),lower=name.toLowerCase();if(/(?:^|[_-])zh(?:-cn)?(?:$|[_-])|chinese|中文/.test(lower))return '中文';if(/(?:^|[_-])en(?:$|[_-])|english/.test(lower))return '英文';if(/(?:^|[_-])ja(?:$|[_-])|japanese|日本/.test(lower))return '日文';return /^(?:game|start|launch|play)$/i.test(name)?'原版 / 默认':name}
 async function isEnigmaLauncher(file){const handle=await fsp.open(file,'r');try{const head=Buffer.alloc(4096),{bytesRead}=await handle.read(head,0,head.length,0);if(bytesRead<256||head.toString('ascii',0,2)!=='MZ')return false;const pe=head.readUInt32LE(0x3c);if(pe+24>bytesRead||head.toString('ascii',pe,pe+4)!=='PE\0\0')return false;const sections=head.readUInt16LE(pe+6),optionalSize=head.readUInt16LE(pe+20),table=pe+24+optionalSize;for(let i=0;i<sections&&table+(i+1)*40<=bytesRead;i++)if(head.toString('ascii',table+i*40,table+i*40+8).replace(/\0/g,'').startsWith('.enigma'))return true;return false}finally{await handle.close()}}
@@ -788,7 +805,8 @@ async function listDirectory(dir,type='game') {
     const electron=type==='game'&&!direct&&!nested?await findElectronWebRoot(full):null;
     const asar=type==='game'&&!direct&&!nested&&!electron?await detectAsarWebRoot(full):null;
     const krkr=type==='game'&&!direct&&!nested&&!electron&&!asar?await detectKrkrProject(full):null;
-    return {name:entry.name,path:full,playable:Boolean(direct?.isFile()||nested?.isFile()||electron||asar||krkr),engine:asar?'electron-asar':krkr?.engine||null,added:addedPaths.has(sourcePathKey(full)),modifiedAt:(stat?.mtime||new Date(0)).toISOString()};
+    const renpy=type==='game'&&!direct&&!nested&&!electron&&!asar&&!krkr?await detectRenpyProject(full):null;
+    return {name:entry.name,path:full,playable:Boolean(direct?.isFile()||nested?.isFile()||electron||asar||krkr||renpy),engine:asar?'electron-asar':krkr?.engine||renpy?.engine||null,added:addedPaths.has(sourcePathKey(full)),modifiedAt:(stat?.mtime||new Date(0)).toISOString()};
   });
   folders.sort((a,b)=>a.name.localeCompare(b.name,'zh-CN',{numeric:true}));
   // 任意地址可浏览：上级目录不再限制在根目录内；到磁盘/共享根即止。
@@ -932,6 +950,7 @@ async function findRecollectionCoverCandidates(root, limit = 80) {
 }
 async function findCoverCandidatesForItem(game, root, limit = 80) {
   if (game?.engine === 'electron-asar') return findAsarCoverCandidates(await asarArchiveFor(game), game.webRoot || '.', limit);
+  if (game?.engine === RENPY_ENGINE) return await findRenpyCoverCandidates(await resolveSource(game.sourcePath), limit);
   if ((game?.type || 'game') === 'recollection') return await findRecollectionCoverCandidates(root, limit);
   return await findCoverCandidates(root, limit);
 }
@@ -1045,12 +1064,13 @@ async function startImport(body) {
   const sourceDir=await resolveLibrarySource(body.sourcePath,type),project=type==='game'?await detectGameProject(sourceDir):{kind:'web',webRoot:await detectWebRoot(sourceDir,type)},webRoot=project.webRoot;
   if(games.some(g=>path.resolve(g.sourcePath)===path.resolve(sourceDir)&&g.type===type))throw Object.assign(new Error(type==='recollection'?'这个回想网页已经添加过':'这个源目录已经添加过'),{status:409});
   const id=crypto.randomUUID();
-  const rawTitle=project.kind==='asar'?await readAsarTitle(project.archive,project.webRoot):await readTitle(webRoot);
+  const rawTitle=project.kind==='asar'?await readAsarTitle(project.archive,project.webRoot):project.kind==='renpy'?(project.title||''):await readTitle(webRoot);
   const title=cleanName(body.title)||cleanName(rawTitle)||cleanName(path.basename(sourceDir));
-  const cover=type==='game'&&project.kind==='asar'?(findAsarCoverCandidates(project.archive,project.webRoot,1)[0]?.path||null):type==='recollection'?((await findRecollectionCoverCandidates(webRoot,1))[0]?.path||null):type==='game'&&project.kind==='web'?await findCover(webRoot):null,now=new Date().toISOString();
-  const game={id,type,title,sourcePath:sourceDir,webRoot:project.kind==='asar'?(project.webRoot||'.'):(path.relative(sourceDir,webRoot)||'.'),cover,notice:'',storageMode:'direct',rating:0,createdAt:now,updatedAt:now};
+  const cover=type==='game'&&project.kind==='asar'?(findAsarCoverCandidates(project.archive,project.webRoot,1)[0]?.path||null):type==='game'&&project.kind==='renpy'?((await findRenpyCoverCandidates(sourceDir,1))[0]?.path||null):type==='recollection'?((await findRecollectionCoverCandidates(webRoot,1))[0]?.path||null):type==='game'&&project.kind==='web'?await findCover(webRoot):null,now=new Date().toISOString();
+  const game={id,type,title,sourcePath:sourceDir,webRoot:project.kind==='asar'?(project.webRoot||'.'):project.kind==='renpy'?'.':(path.relative(sourceDir,webRoot)||'.'),cover,notice:'',storageMode:'direct',rating:0,createdAt:now,updatedAt:now};
   if(type==='game'&&project.kind==='krkr'){game.engine=project.engine;game.runtime=project.runtime;game.xp3Files=project.xp3Files;game.launcher=null;game.translation=null}
   else if(type==='game'&&project.kind==='asar'){game.engine=project.engine;game.asarFile=project.asarFile;game.launcher=null;game.translation=null}
+  else if(type==='game'&&project.kind==='renpy'){game.engine=project.engine;game.runtime=project.runtime;game.launcher=null;game.translation=null}
   else if(type==='game'){game.launcher=await selectedLauncher(sourceDir,body.launcher,{required:true});await prepareLauncherOverlay(game,sourceDir,game.launcher);await attachTranslation(game)};
   games.unshift(game);await saveGames();
   const job={id,type:'register',entryType:type,gameId:id,title,state:'done',sourcePath:sourceDir,createdAt:now,finishedAt:now};
@@ -1064,9 +1084,9 @@ async function startBatchImport(body) {
     const sourcePath=path.join(parent,entry.name);
     if(games.some(game=>(game.type||'game')==='game'&&sourcePathKey(game.sourcePath)===sourcePathKey(sourcePath))){skipped.push({name:entry.name,sourcePath,reason:'已经添加'});continue}
     try{
-      const project=await detectGameProject(sourcePath),webRoot=project.webRoot,rawTitle=project.kind==='asar'?await readAsarTitle(project.archive,project.webRoot):await readTitle(webRoot),title=cleanName(rawTitle)||cleanName(entry.name),existing=games.find(game=>(game.type||'game')==='game'&&game.title.toLocaleLowerCase('zh-CN')===title.toLocaleLowerCase('zh-CN'));
+      const project=await detectGameProject(sourcePath),webRoot=project.webRoot,rawTitle=project.kind==='asar'?await readAsarTitle(project.archive,project.webRoot):project.kind==='renpy'?(project.title||''):await readTitle(webRoot),title=cleanName(rawTitle)||cleanName(entry.name),existing=games.find(game=>(game.type||'game')==='game'&&game.title.toLocaleLowerCase('zh-CN')===title.toLocaleLowerCase('zh-CN'));
       if(existing&&!replaceGameIds.has(existing.id)){duplicates.push({existingGameId:existing.id,title,existingSourcePath:existing.sourcePath,sourcePath});continue}
-      if(existing){const now=new Date().toISOString(),replacement={...existing,title,sourcePath,webRoot:project.kind==='asar'?(project.webRoot||'.'):(path.relative(sourcePath,webRoot)||'.'),cover:project.kind==='asar'?(findAsarCoverCandidates(project.archive,project.webRoot,1)[0]?.path||null):project.kind==='web'?await findCover(webRoot):null,storageMode:'direct',updatedAt:now};if(project.kind==='krkr'){replacement.engine=project.engine;replacement.runtime=project.runtime;replacement.xp3Files=project.xp3Files;delete replacement.asarFile;replacement.launcher=null;replacement.translation=null;delete replacement.translationSelection}else if(project.kind==='asar'){replacement.engine=project.engine;replacement.asarFile=project.asarFile;delete replacement.runtime;delete replacement.xp3Files;replacement.launcher=null;replacement.translation=null;delete replacement.translationSelection}else{delete replacement.engine;delete replacement.asarFile;delete replacement.runtime;delete replacement.xp3Files;replacement.launcher=await selectedLauncher(sourcePath,existing.launcher?.file,{required:true});await prepareLauncherOverlay(replacement,sourcePath,replacement.launcher);delete replacement.translationSelection;await attachTranslation(replacement)}Object.assign(existing,replacement);invalidateGameCaches(existing.id);clearKrkrArchive(existing.id);await saveGames();replaced.push({id:existing.id,title,sourcePath});continue}
+      if(existing){const now=new Date().toISOString(),replacement={...existing,title,sourcePath,webRoot:project.kind==='asar'?(project.webRoot||'.'):project.kind==='renpy'?'.':(path.relative(sourcePath,webRoot)||'.'),cover:project.kind==='asar'?(findAsarCoverCandidates(project.archive,project.webRoot,1)[0]?.path||null):project.kind==='renpy'?((await findRenpyCoverCandidates(sourcePath,1))[0]?.path||null):project.kind==='web'?await findCover(webRoot):null,storageMode:'direct',updatedAt:now};if(project.kind==='krkr'){replacement.engine=project.engine;replacement.runtime=project.runtime;replacement.xp3Files=project.xp3Files;delete replacement.asarFile;replacement.launcher=null;replacement.translation=null;delete replacement.translationSelection}else if(project.kind==='asar'){replacement.engine=project.engine;replacement.asarFile=project.asarFile;delete replacement.runtime;delete replacement.xp3Files;replacement.launcher=null;replacement.translation=null;delete replacement.translationSelection}else if(project.kind==='renpy'){replacement.engine=project.engine;replacement.runtime=project.runtime;delete replacement.asarFile;delete replacement.xp3Files;replacement.launcher=null;replacement.translation=null;delete replacement.translationSelection}else{delete replacement.engine;delete replacement.asarFile;delete replacement.runtime;delete replacement.xp3Files;replacement.launcher=await selectedLauncher(sourcePath,existing.launcher?.file,{required:true});await prepareLauncherOverlay(replacement,sourcePath,replacement.launcher);delete replacement.translationSelection;await attachTranslation(replacement)}Object.assign(existing,replacement);invalidateGameCaches(existing.id);clearKrkrArchive(existing.id);await saveGames();replaced.push({id:existing.id,title,sourcePath});continue}
       const job=await startImport({sourcePath});imported.push({id:job.gameId,title:job.title,sourcePath});
     }
     catch(error){skipped.push({name:entry.name,sourcePath,reason:error.status===422&&/未找到 index\.html/.test(error.message)?'不是可导入的 RPG Maker 网页游戏':error.message||'导入失败'})}
@@ -1077,12 +1097,13 @@ async function startSync(id) {
   const game=games.find(g=>g.id===id);
   if(!game)throw Object.assign(new Error('项目不存在'),{status:404});
   const type=game.type||'game',sourceDir=await resolveLibrarySource(game.sourcePath,type),project=type==='game'?await detectGameProject(sourceDir):{kind:'web',webRoot:await detectWebRoot(sourceDir,type)},gameRoot=project.webRoot;
-  const rawTitle=project.kind==='asar'?await readAsarTitle(project.archive,project.webRoot):await readTitle(gameRoot);
+  const rawTitle=project.kind==='asar'?await readAsarTitle(project.archive,project.webRoot):project.kind==='renpy'?(project.title||''):await readTitle(gameRoot);
   game.title=cleanName(rawTitle)||game.title;
-  game.webRoot=project.kind==='asar'?(project.webRoot||'.'):(path.relative(sourceDir,gameRoot)||'.');
+  game.webRoot=project.kind==='asar'?(project.webRoot||'.'):project.kind==='renpy'?'.':(path.relative(sourceDir,gameRoot)||'.');
   if(type==='game'&&project.kind==='krkr'){game.engine=project.engine;game.runtime=project.runtime;game.xp3Files=project.xp3Files;delete game.asarFile;game.launcher=null;game.translation=null;clearKrkrArchive(game.id)}
   else if(type==='game'&&project.kind==='asar'){game.engine=project.engine;game.asarFile=project.asarFile;delete game.runtime;delete game.xp3Files;game.launcher=null;game.translation=null;game.cover=findAsarCoverCandidates(project.archive,project.webRoot,1)[0]?.path||null}
-  else if(type==='game'){delete game.asarFile;delete game.runtime;delete game.xp3Files;if(game.engine==='electron-asar')delete game.engine;if(game.launcher){const launcher=await selectedLauncher(sourceDir,game.launcher.file);if(launcher.fingerprint!==game.launcher.fingerprint||!await overlayRootFor(game))await prepareLauncherOverlay(game,sourceDir,launcher);game.launcher=launcher}game.cover=await findCover(gameRoot);await attachTranslation(game)}
+  else if(type==='game'&&project.kind==='renpy'){game.engine=project.engine;game.runtime=project.runtime;delete game.asarFile;delete game.xp3Files;game.launcher=null;game.translation=null;clearRenpyCache(game.id,sourceDir);await fsp.rm(path.join(RENPY_CACHE_DIR,game.id),{recursive:true,force:true}).catch(()=>{});game.cover=(await findRenpyCoverCandidates(sourceDir,1))[0]?.path||game.cover||null}
+  else if(type==='game'){delete game.asarFile;delete game.runtime;delete game.xp3Files;if(game.engine==='electron-asar'||game.engine===RENPY_ENGINE)delete game.engine;if(game.launcher){const launcher=await selectedLauncher(sourceDir,game.launcher.file);if(launcher.fingerprint!==game.launcher.fingerprint||!await overlayRootFor(game))await prepareLauncherOverlay(game,sourceDir,launcher);game.launcher=launcher}game.cover=await findCover(gameRoot);await attachTranslation(game)}
   else if(type==='recollection'){const existingFile=game.cover&&!managedCoverFile(game.cover)?safeJoin(gameRoot,`/${game.cover}`):null;const keep=Boolean(game.cover&&(managedCoverFile(game.cover)||(existingFile&&(await fsp.stat(existingFile).catch(()=>null))?.isFile())));if(!keep)game.cover=(await findRecollectionCoverCandidates(gameRoot,1))[0]?.path||null}
   game.storageMode='direct';
   game.updatedAt=new Date().toISOString();
@@ -1109,7 +1130,7 @@ async function updateGame(id,body,user) {
     game.notice=notice;if(notice)game.noticeUpdatedAt=new Date().toISOString();else delete game.noticeUpdatedAt;gameChanged=true;
   }
   if(Object.hasOwn(body,'cover')){
-    const gameRoot=game.engine==='electron-asar'?null:await gameRootFor(game);
+    const gameRoot=game.engine==='electron-asar'||game.engine===RENPY_ENGINE?null:await gameRootFor(game);
     const cover=String(body.cover||'').replaceAll('\\','/');
     const managed=managedCoverFile(cover),managedStat=managed?await fsp.stat(managed.file).catch(()=>null):null;
     if(managed&&!managedStat?.isFile())throw Object.assign(new Error('本地托管封面不存在'),{status:400});
@@ -1133,7 +1154,7 @@ async function updateGame(id,body,user) {
 const _gameRootCache = new Map();
 function invalidateGameCaches(gameId, root = null) {
   const g = findGame(gameId);
-  if (g?.sourcePath) { clearExternalPatchCache(g.sourcePath); clearAsarCache(g.sourcePath); }
+  if (g?.sourcePath) { clearExternalPatchCache(g.sourcePath); clearAsarCache(g.sourcePath); clearRenpyCache(gameId, g.sourcePath); }
   _gameRootCache.delete(gameId);
   _overlayRootCache.delete(gameId);
   _translationMapCache.delete(gameId);
@@ -1161,7 +1182,7 @@ async function removeGame(id) {
   const index=games.findIndex(g=>g.id===id);
   if(index<0) throw Object.assign(new Error('游戏不存在'),{status:404});
   const [game]=games.splice(index,1);invalidateGameCaches(id);clearKrkrArchive(id);delete ratings.games[id];delete comments.games[id];for(const [key,list] of Object.entries(favorites.users)){favorites.users[key]=list.filter(x=>x!==id);if(!favorites.users[key].length)delete favorites.users[key]}await saveGames();await saveRatings();await saveComments();await saveFavorites();
-  await Promise.all([fsp.rm(path.join(LEGACY_LIBRARY_DIR,id),{recursive:true,force:true}),fsp.rm(path.join(LAUNCHER_OVERLAY_DIR,id),{recursive:true,force:true}),removeUserGameSaves(id)]);
+  await Promise.all([fsp.rm(path.join(LEGACY_LIBRARY_DIR,id),{recursive:true,force:true}),fsp.rm(path.join(LAUNCHER_OVERLAY_DIR,id),{recursive:true,force:true}),fsp.rm(path.join(RENPY_CACHE_DIR,id),{recursive:true,force:true}),removeUserGameSaves(id)]);
   return game;
 }
 function safeJoin(root, decodedPath) {
@@ -2452,7 +2473,7 @@ const requestHandler=async(req,res)=>{
   try{
     const rawPath=String(req.url||'').split('?')[0];if(rawPath.startsWith('/api/rgss/')&&/(?:^|\/)(?:\.\.|%2e%2e)(?:\/|%2f|$)/i.test(rawPath))return text(res,400,'路径无效');
     const url=new URL(req.url,'http://localhost'),p=url.pathname;
-    const secureRedirect=buildKrkrHttpsRedirect({encrypted:Boolean(req.socket?.encrypted),forwardedProto:req.headers['x-forwarded-proto'],forwardedHost:req.headers['x-forwarded-host']||reqHostOf(req),trustForwardedHeaders:Boolean(config.proxy?.trustForwardedHeaders),url,httpsConfig:config.https,isKrkrGame:id=>{const g=findGame(id);return Boolean(g&&g.type==='game'&&g.engine==='krkr2')}});
+    const secureRedirect=buildKrkrHttpsRedirect({encrypted:Boolean(req.socket?.encrypted),forwardedProto:req.headers['x-forwarded-proto'],forwardedHost:req.headers['x-forwarded-host']||reqHostOf(req),trustForwardedHeaders:Boolean(config.proxy?.trustForwardedHeaders),url,httpsConfig:config.https,isKrkrGame:id=>{const g=findGame(id);return Boolean(g&&g.type==='game'&&(g.engine==='krkr2'||g.engine===RENPY_ENGINE))}});
     if(secureRedirect){res.writeHead(307,{Location:secureRedirect,'Cache-Control':'no-store'});return res.end()}
     if(p==='/api/auth/registration'&&req.method==='GET')return json(res,200,{mode:settings.registration.mode});
     if(p==='/api/auth/login'&&req.method==='POST'){const body=await readBody(req),username=String(body.username||'').trim();const lk=loginGuardKey('login',username);if(loginRateLimited(res,lk))return;if(username===authConfig().adminUsername&&await passwordValid(body.password)){clearLoginFailures(lk);return sendAuth(res,{username,role:'admin'})}const account=users.accounts.find(x=>x.usernameKey===usernameKey(username)&&x.status!=='pending');if(!account||!await accountPasswordValid(account,body.password)){noteLoginFailure(lk);return json(res,401,{error:'账号或密码错误'})}clearLoginFailures(lk);return sendAuth(res,{id:account.id,username:account.username,role:'user'})}
@@ -2481,7 +2502,7 @@ const requestHandler=async(req,res)=>{
     let pendingMatch=p.match(/^\/api\/accounts\/([^/]+)\/(approve|reject)$/);if(pendingMatch&&req.method==='POST'){const index=users.accounts.findIndex(x=>x.id===pendingMatch[1]&&x.status==='pending');if(index<0)return json(res,404,{error:'待审核账号不存在'});const account=users.accounts[index];if(pendingMatch[2]==='approve'){delete account.status;account.approvedAt=new Date().toISOString();await saveUsers();return json(res,200,{account:publicAccount(account)})}users.accounts.splice(index,1);await saveUsers();return json(res,200,{rejected:publicPendingAccount(account)})}
     let accountMatch=p.match(/^\/api\/accounts\/([^/]+)$/);if(accountMatch&&req.method==='DELETE'){const index=users.accounts.findIndex(x=>x.id===accountMatch[1]);if(index<0)return json(res,404,{error:'账号不存在'});const [account]=users.accounts.splice(index,1);for(const votes of Object.values(ratings.games))if(votes&&typeof votes==='object')delete votes[account.id];for(const [gameId,list] of Object.entries(comments.games)){comments.games[gameId]=list.filter(x=>x.userId!==account.id).map(x=>({...x,likedBy:(x.likedBy||[]).filter(id=>id!==account.id)}));if(!comments.games[gameId].length)delete comments.games[gameId]}delete favorites.users[account.id];await fsp.rm(path.join(USER_SAVE_DIR,gameSaveUserKey({role:'user',id:account.id})),{recursive:true,force:true});await saveUsers();await saveRatings();await saveComments();await saveFavorites();return json(res,200,{removed:publicAccount(account)})}
     if(p==='/api/browse' && req.method==='GET'){const type=url.searchParams.get('type')==='recollection'?'recollection':'game';return json(res,200,await listDirectory(url.searchParams.get('path')||'',type))}
-    if(p==='/api/game-launchers'&&req.method==='GET'){const source=await resolveSource(url.searchParams.get('path')||''),krkr=await detectKrkrProject(source);if(krkr)return json(res,200,{sourcePath:source,engine:krkr.engine,launchers:[],requiresSelection:false});const asar=await detectAsarWebRoot(source);if(asar)return json(res,200,{sourcePath:source,engine:'electron-asar',launchers:[],requiresSelection:false});const launchers=await discoverLaunchers(source);return json(res,200,{sourcePath:source,launchers,requiresSelection:launchers.filter(x=>x.browserCompatible).length>1})}
+    if(p==='/api/game-launchers'&&req.method==='GET'){const source=await resolveSource(url.searchParams.get('path')||''),krkr=await detectKrkrProject(source);if(krkr)return json(res,200,{sourcePath:source,engine:krkr.engine,launchers:[],requiresSelection:false});const asar=await detectAsarWebRoot(source);if(asar)return json(res,200,{sourcePath:source,engine:'electron-asar',launchers:[],requiresSelection:false});const renpy=await detectRenpyProject(source);if(renpy)return json(res,200,{sourcePath:source,engine:renpy.engine,launchers:[],requiresSelection:false});const launchers=await discoverLaunchers(source);return json(res,200,{sourcePath:source,launchers,requiresSelection:launchers.filter(x=>x.browserCompatible).length>1})}
     if(p==='/api/translation-candidates'&&req.method==='GET'){const source=await resolveSource(url.searchParams.get('path')||'');return json(res,200,{sourcePath:source,candidates:await translationCandidates(source)})}
     if(p==='/api/import' && req.method==='POST') return json(res,202,await startImport(await readBody(req)));
     if(p==='/api/import-batch' && req.method==='POST') return json(res,202,await startBatchImport(await readBody(req)));
@@ -2493,7 +2514,7 @@ const requestHandler=async(req,res)=>{
     }
     m=p.match(/^\/api\/games\/([^/]+)\/covers$/); if(m && req.method==='GET'){
       const game=findGame(m[1]); if(!game) return json(res,404,{error:'游戏不存在'});
-      const candidates=await findCoverCandidatesForItem(game,game.engine==='electron-asar'?null:await gameRootFor(game));
+      const candidates=await findCoverCandidatesForItem(game,game.engine==='electron-asar'||game.engine===RENPY_ENGINE?null:await gameRootFor(game));
       return json(res,200,{cover:game.cover,candidates});
     }
     m=p.match(/^\/api\/games\/([^/]+)\/comments$/);if(m){
@@ -2521,12 +2542,21 @@ const requestHandler=async(req,res)=>{
     m=p.match(/^\/covers\/([^/]+)$/); if(m){
       const game=findGame(m[1]); if(!game) return text(res,404,'游戏不存在');
       if(game.engine==='electron-asar')return await serveAsarCover(req,res,game,game.cover||'');
+      if(game.engine===RENPY_ENGINE&&game.cover&&!managedCoverFile(game.cover)){
+        res.setHeader('Cross-Origin-Resource-Policy','same-origin');
+        return await serveRenpyGameAsset(req,res,{sourceDir:await resolveSource(game.sourcePath),overlayDir:await renpyOverlayDirFor(game),relPath:game.cover.replace(/^game\//i,''),mimeTable:MIME,serveFileFn:serveFile});
+      }
       return await serveCover(req,res,await gameRootFor(game),game.cover||'');
     }
     m=p.match(/^\/cover-preview\/([^/]+)$/); if(m){
       const game=findGame(m[1]); if(!game) return text(res,404,'游戏不存在');
       if(game.engine==='electron-asar')return await serveAsarCover(req,res,game,url.searchParams.get('path')||'');
-      return await serveCover(req,res,await gameRootFor(game),url.searchParams.get('path')||'');
+      const rel=url.searchParams.get('path')||'';
+      if(game.engine===RENPY_ENGINE&&rel&&!managedCoverFile(rel)){
+        res.setHeader('Cross-Origin-Resource-Policy','same-origin');
+        return await serveRenpyGameAsset(req,res,{sourceDir:await resolveSource(game.sourcePath),overlayDir:await renpyOverlayDirFor(game),relPath:rel.replace(/^game\//i,''),mimeTable:MIME,serveFileFn:serveFile});
+      }
+      return await serveCover(req,res,await gameRootFor(game),rel);
     }
     m=p.match(/^\/startup-diagnostics\/([^/]+)\.js$/);if(m){const game=games.find(g=>g.id===m[1]);if(!game)return text(res,404,'游戏不存在');const body=Buffer.from(startupDiagnostics(m[1]));res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':body.length,'Cache-Control':'no-store'});return res.end(body)}
     m=p.match(/^\/save-bridge\/([^/]+)\.js$/); if(m){
@@ -2661,6 +2691,59 @@ const requestHandler=async(req,res)=>{
       return await serveFile(req,res,await gameRootFor(item),sub,cache);
     }
     const krkrIsolation={'Cross-Origin-Opener-Policy':'same-origin','Cross-Origin-Embedder-Policy':'require-corp','Cross-Origin-Resource-Policy':'same-origin'};
+    m=p.match(/^\/api\/renpy-saves\/([^/]+)(?:\/([^/]+))?$/); if(m){
+      const game=findGame(m[1]); if(!game||game.type!=='game'||game.engine!==RENPY_ENGINE) return json(res,404,{error:'RenPy 游戏不存在'});
+      const sourceDir=await resolveSource(game.sourcePath);
+      const userSaveRoot=canWriteGameSaves(user)?path.join(USER_SAVE_DIR,gameSaveUserKey(user),game.id):null;
+      const saveName=m[2]?decodeURIComponent(m[2]):null;
+      if(!saveName&&req.method==='GET'){
+        const files=await listRenpySaves(sourceDir,userSaveRoot);
+        return json(res,200,{canSave:canWriteGameSaves(user),files});
+      }
+      if(saveName&&!RENPY_SAVE_NAME_RE.test(saveName))return json(res,400,{error:'RenPy 存档名称无效'});
+      if(saveName&&(req.method==='GET'||req.method==='HEAD')){
+        const buf=await readRenpySaveFile(sourceDir,userSaveRoot,saveName);
+        if(buf===null)return text(res,404,'存档不存在');
+        res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':buf.length,'Cache-Control':'no-store','Cross-Origin-Resource-Policy':'same-origin'});
+        return req.method==='HEAD'?res.end():res.end(buf);
+      }
+      if(!canWriteGameSaves(user))return json(res,403,{error:'游客只能读取 NAS 存档，请注册并登录后保存独立进度',code:'SAVE_REGISTRATION_REQUIRED'});
+      if(saveName&&req.method==='PUT'){
+        const raw=await readRawBody(req);
+        await writeRenpySaveFile(userSaveRoot,saveName,raw,{serializeSaveWrite,atomicWriteSave});
+        return json(res,200,{ok:true,name:saveName,bytes:raw.length});
+      }
+      if(saveName&&req.method==='DELETE'){
+        await removeRenpySaveFile(userSaveRoot,saveName,{serializeSaveWrite,atomicWriteSave});
+        return json(res,200,{ok:true,name:saveName});
+      }
+      return json(res,405,{error:'方法不允许'});
+    }
+    if(p.startsWith('/renpy-runtime/')){
+      return await serveFile(req,res,RENPY_RUNTIME_DIR,p.slice('/renpy-runtime'.length)||'/','public, max-age=86400',null,krkrIsolation,false);
+    }
+    m=p.match(/^\/renpy-games\/([^/]+)(\/.*)?$/); if(m){
+      const game=findGame(m[1]); if(!game||game.type!=='game'||game.engine!==RENPY_ENGINE) return text(res,404,'RenPy 游戏不存在');
+      const sub=m[2]||'/';
+      if(sub==='/'||sub==='/index.html'){
+        const body=Buffer.from(renderRenpyIndexHtml(game),'utf8');
+        res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Content-Length':body.length,'Cache-Control':'no-store',...krkrIsolation});
+        return req.method==='HEAD'?res.end():res.end(body);
+      }
+      if((sub==='/game.pack'||sub==='/game.zip')&&(req.method==='GET'||req.method==='HEAD')){
+        const sourceDir=await resolveSource(game.sourcePath);
+        const overlayDir=await renpyOverlayDirFor(game);
+        const built=await buildRenpyGameZip({gameId:game.id,sourceDir,engineDir:RENPY_ENGINE_DIR,overlayDir,cacheDir:RENPY_CACHE_DIR});
+        return await serveFile(req,res,path.dirname(built.zipFile),'/game.zip','no-cache',null,{...krkrIsolation,'X-Content-Type-Options':'nosniff'},false,built.stat);
+      }
+      if(sub.startsWith('/game/')&&(req.method==='GET'||req.method==='HEAD')){
+        let rel=sub.slice('/game/'.length);
+        try{rel=decodeURIComponent(rel.replace(/%(?![\da-f]{2})/gi,'%25'))}catch{return text(res,400,'路径无效')}
+        Object.entries(krkrIsolation).forEach(([k,v])=>res.setHeader(k,v));
+        return await serveRenpyGameAsset(req,res,{sourceDir:await resolveSource(game.sourcePath),overlayDir:await renpyOverlayDirFor(game),relPath:rel,mimeTable:MIME,serveFileFn:serveFile});
+      }
+      return text(res,404,'文件不存在');
+    }
     m=p.match(/^\/api\/krkr\/([^/]+)\/bundled-save\/([^/]+)$/);if(m&&(req.method==='GET'||req.method==='HEAD')){
       const game=games.find(g=>g.id===m[1]&&g.type==='game'&&g.engine==='krkr2'),allowed=KRKR_BUNDLED_SAVE_FILES.get(m[1]),fileName=m[2];
       if(!game||!allowed)return text(res,404,'KRKR 全 CG 存档不存在');
@@ -2686,6 +2769,7 @@ const requestHandler=async(req,res)=>{
       const game=findGame(m[1]); if(!game||game.type!=='game') return text(res,404,'游戏不存在');
       const [drsBoost,nwjs,hiroka,itanki,flowerCore,wataridori,steamworks,externMessage,eli]=await Promise.all([compatMatches(game,'drsBoost'),compatMatches(game,'nwjsShim'),compatMatches(game,'hiroka'),compatMatches(game,'itanki'),compatMatches(game,'flowerCore'),compatMatches(game,'wataridori'),compatMatches(game,'steamworks'),compatMatches(game,'externMessage'),compatMatches(game,'eli')]);
       if(game.engine==='krkr2'){const sub=m[2]||'/';if(sub==='/' ){res.writeHead(302,{Location:`/krkr-runtime/${game.id}/`,'Cache-Control':'no-store'});return res.end()}return text(res,404,'KRKR 资源由浏览器运行时提供')}
+      if(game.engine===RENPY_ENGINE){const sub=m[2]||'/';if(sub==='/'||sub==='/index.html'){res.writeHead(302,{Location:`/renpy-games/${game.id}/`,'Cache-Control':'no-store'});return res.end()}return text(res,404,'RenPy 资源由浏览器运行时提供')}
       if(game.engine==='electron-asar'){
         let sub=m[2]||'/';try{const dec=decodeURIComponent(sub);if(dec!==sub&&!/[\\]|(^|\/)\.\.(\/|$)/.test(dec))sub=dec}catch{}
         const archive=await asarArchiveFor(game);if(!archive)return text(res,404,'app.asar 不存在或损坏');
@@ -2726,7 +2810,7 @@ const requestHandler=async(req,res)=>{
       }
       if(sub==='/js/main.js')return await serveMainCompat(req,res,root,game.id,loadSession);if(sub==='/js/plugins.js')return await servePluginListCompat(req,res,root,loadSession,game.id);if(sub==='/js/plugins/TS_CommonSave.js')return await serveTSCommonSaveCompat(req,res,root,loadSession);if(drsBoost&&sub==='/js/plugins/DRS_BoostEngine.js')return await serveDrsBoostEngineCompat(req,res,root,game.id,loadSession);if(nwjs&&sub==='/js/plugins/DRS_BoostEngineMV.js')return await serveDrsBoostEngineCompat(req,res,root,game.id,loadSession,'DRS_BoostEngineMV.js');if(hiroka&&new RegExp(`^/js/plugins/(?:${HIROKA_PLUGIN_DIR}/)?(?:PluginUtils|AsyncLoadImage|AdvExtention|FontDictionary)\\.js$`).test(sub))return await serveHirokaPluginCompat(req,res,root,game.id,path.basename(sub,'.js'),loadSession);if(/^\/js\/plugins\/(?:Text2Frame|del_Text2Frame|del_CBR_LoadAllMapFile)\.js$/.test(sub))return await serveText2FrameCompat(req,res,root,path.basename(sub,'.js'),loadSession);if(sub==='/js/plugins/CommonSave.js')return await serveCommonSaveCompat(req,res,root,loadSession);if(/^\/js\/plugins\/(?:TS_ReplayMode|TS_Decode)\.js$/.test(sub))return await serveScenarioPluginCompat(req,res,root,path.basename(sub,'.js'),loadSession);if(/^\/js\/plugins\/(?:TitleExtra|CGGallery|EventGallery|SubFolderPicture)\.js$/.test(sub))return await serveGalleryUnlockCompat(req,res,root,game.id,path.basename(sub,'.js'),loadSession);if(sub==='/js/plugins/CsvAutoLoader.js')return await serveCsvAutoLoaderCompat(req,res,root,loadSession);if(sub==='/js/plugins/mtool_translator.js')return await serveMtoolFastCompat(req,res,root,loadSession);if(sub==='/lng.txt'){const lngSrc=await fsp.readFile(path.join(root,'..','lng.txt')).catch(()=>null)||await fsp.readFile(path.join(root,'lng.txt')).catch(()=>null);if(!lngSrc)return text(res,404,'文件不存在');res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Content-Length':lngSrc.length,'Cache-Control':'no-store'});return res.end(lngSrc)}if(sub==='/js/plugins/JsScript76Set.js')return await serveJsScript76SetCompat(req,res,root,loadSession);if(sub==='/js/plugins/JsScript64Set.js')return await serveJsScript64SetCompat(req,res,root,loadSession);if(sub==='/js/plugins/PicturePointColor.js')return await servePicturePointColorCompat(req,res,root,loadSession);if(sub==='/js/plugins/SaveSlotCustom.js')return await serveSaveSlotCustomCompat(req,res,root,loadSession);if(sub==='/js/plugins/DRS_AllDataExtractor.js')return await serveDevExtractorCompat(req,res,root,loadSession);if(sub==='/js/plugins/Movie.js')return await serveMovieFPluginCompat(req,res,root,loadSession);if(sub==='/js/plugins/Sakura_MapNameExtend.js')return await serveSakuraMapNameCompat(req,res,root,loadSession);if(sub==='/js/plugins/SoR_DataNoteExtension_MZ.js')return await serveSoRDataNoteCompat(req,res,root,loadSession);if(sub==='/js/plugins/MoviePicture.js')return await serveMoviePictureCompat(req,res,root,loadSession);if(sub==='/js/plugins/Ayatam_AdvancedCharacterGraphics.js')return await serveAyatamCompat(req,res,root,baseRoot,loadSession);if(sub==='/js/plugins/enc_lv2d.js')return await serveEncLv2dCompat(req,res,root,loadSession);if(itanki&&(sub==='/js/plugins/DKTools.js'||sub==='/js/plugins/DKTools.v5.js'))return await serveItankiDKToolsCompat(req,res,root,sub,loadSession);if(itanki&&sub==='/js/plugins/live2d/cubism4ForMZ.js')return await serveItankiCubismCompat(req,res,root,loadSession);if(sub==='/js/plugins/FlowerCore.js'&&flowerCore)return await serveFlowerCoreCompat(req,res,root,loadSession);if(sub==='/js/plugins/Wataridori_AddFileSystem.js'&&wataridori)return await serveWataridoriCompat(req,res,root,loadSession);if(sub==='/js/plugins/Torigoya_Achievement2.js'&&wataridori)return await serveTorigoyaAchievementCompat(req,res,root,loadSession);if(sub==='/js/plugins/NekoGakuen_SteamworksAPI.js'&&steamworks)return await serveSteamworksCompat(req,res,root,loadSession);if(sub==='/js/plugins/Ramza_PreTitleSplash_MZ.js')return await serveRamzaSplashCompat(req,res,root,loadSession);if(sub==='/js/plugins/Chimaki_Lang.js')return await serveChimakiLangCompat(req,res,root,loadSession);if(sub==='/js/plugins/villaA_AnimationTitleButtonFilter1.js')return await serveVillaAAnimationTitleCompat(req,res,root,loadSession);if(sub==='/js/plugins/CGMZ_SplashScreen.js')return await serveCycloneSplashCompat(req,res,root,loadSession);if(sub==='/js/plugins/stwv_allDataFlag.js')return await serveStwvAllDataFlagCompat(req,res,root,loadSession);if(sub==='/data/ExternMessage_en.csv'&&externMessage)return await serveExternMessageCsvCompat(req,res,root,loadSession);if(sub==='/data/CommonEvents.json')return await serveCommonEventsCompat(req,res,root,loadSession);if(sub==='/js/rpg_core.js'||sub==='/js/rmmz_core.js')return await serveCoreWithCompat(req,res,root,path.basename(sub),loadSession,game.id);if(hiroka&&/\.(?:png_?|ogg_?)$/i.test(sub)){const r=await serveHirokaEncryptedCompat(req,res,root,sub,loadSession,game.id);if(r!==null)return r}if(eli){const r=await serveEliPictureCompat(req,res,root,sub,loadSession);if(r!==null)return r}if(itanki){const r=await serveItankiStampCompat(req,res,sub,loadSession);if(r!==null)return r;const r2=await serveItankiLocaleCompat(req,res,root,sub,loadSession);if(r2!==null)return r2}if(sub.startsWith('/img/')){const at=await serveAtlasCompat(req,res,root,sub);if(at!==null)return at;const r=await serveImageTextureCompat(req,res,root,sub);if(r===true)return;if(r&&typeof r==='object')return await serveFile(req,res,root,sub,'public, max-age=86400',loadSession,{},false,r);const r2=await serveMissingImageFallback(req,res,root,sub);if(r2!==null)return r2}if(/\.m4a$/i.test(sub)&&await serveM4aFallback(req,res,root,sub,game.id,loadSession))return;if(/\.rpgmvm$/i.test(sub)&&await serveEncryptedAudioM4a(req,res,root,sub,game,loadSession))return;if(/^\/js\/plugins\/.+\.js$/i.test(sub)){const r=await servePluginMarkerStripCompat(req,res,root,sub,loadSession);if(r!==null)return r}return await serveFile(req,res,root,sub,'public, max-age=86400',loadSession);
     }
-    if(p==='/player.html'&&url.searchParams.get('game')){const game=games.find(g=>g.id===url.searchParams.get('game'));if(game?.engine==='krkr2')return await serveFile(req,res,PUBLIC_DIR,p,'no-cache',null,krkrIsolation);if(game&&game.type==='game'){const groot=await gameRootFor(game).catch(()=>null);if(groot&&await isGodotWeb(groot)){const red=godotWebHttpsRedirect({req,url,httpsConfig:config.https});if(red){res.writeHead(302,{Location:red,'Cache-Control':'no-store'});return res.end()}}}}
+    if(p==='/player.html'&&url.searchParams.get('game')){const game=games.find(g=>g.id===url.searchParams.get('game'));if(game?.engine==='krkr2'||game?.engine===RENPY_ENGINE)return await serveFile(req,res,PUBLIC_DIR,p,'no-cache',null,krkrIsolation);if(game&&game.type==='game'){const groot=await gameRootFor(game).catch(()=>null);if(groot&&await isGodotWeb(groot)){const red=godotWebHttpsRedirect({req,url,httpsConfig:config.https});if(red){res.writeHead(302,{Location:red,'Cache-Control':'no-store'});return res.end()}}}}
     if(p==='/config.js') return text(res,200,`window.SITE_CONFIG=${JSON.stringify({title:config.siteTitle})};`);
     if(p==='/krkr-runtime/index.html'||p.endsWith('/krkr-runtime/index.html')){
       const file=path.join(KRKR_RUNTIME_DIR,'index.html'),source=await fsp.readFile(file,'utf8').catch(()=>null);

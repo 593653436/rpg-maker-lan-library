@@ -1,6 +1,8 @@
 const KRKR_PLAYER = /^\/player\.html$/;
 const KRKR_RUNTIME = /^\/krkr-runtime\/([^/]+)(?:\/|$)/;
 const KRKR_ARCHIVE = /^\/api\/krkr\/([^/]+)\/game\.zip$/;
+const RENPY_GAMES = /^\/renpy-games\/([^/]+)(?:\/|$)/;
+const RENPY_SAVES = /^\/api\/renpy-saves\/([^/]+)(?:\/|$)/;
 
 function checkedHttpsOrigin(config) {
   if (!config?.enabled) return null;
@@ -34,7 +36,7 @@ export function buildKrkrHttpsRedirect({ encrypted, forwardedProto, forwardedHos
   if (!origin) return null;
   let gameId = null;
   if (KRKR_PLAYER.test(url.pathname)) gameId = url.searchParams.get('game');
-  else gameId = KRKR_RUNTIME.exec(url.pathname)?.[1] || KRKR_ARCHIVE.exec(url.pathname)?.[1] || null;
+  else gameId = KRKR_RUNTIME.exec(url.pathname)?.[1] || KRKR_ARCHIVE.exec(url.pathname)?.[1] || RENPY_GAMES.exec(url.pathname)?.[1] || RENPY_SAVES.exec(url.pathname)?.[1] || null;
   if (!gameId || !isKrkrGame(gameId)) return null;
   return origin + url.pathname + url.search;
 }
