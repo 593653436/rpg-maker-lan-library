@@ -79,6 +79,8 @@ test('Electron unpacked HTML5 & app.asar streaming + dual-mode save bridge + Ref
     write(path.join(unpacked, 'resources', 'app', 'game', 'index.html'), '<!doctype html><html><head><title>Unpacked HTML5</title><script type="module" src="src/main.js"></script></head><body></body></html>'),
     write(path.join(unpacked, 'resources', 'app', 'game', 'src', 'main.js'), 'export const ok = true;\n'.repeat(100)),
     write(path.join(unpacked, 'resources', 'app', 'game', 'assets', 'ui', 'title_kv.png'), bigCoverPng),
+    write(path.join(unpacked, 'resources', 'app', 'game', 'art', 'logo.png'), makePng(64, 64)),
+    write(path.join(unpacked, 'resources', 'app', 'game', 'art', 'cg', 'scene1.png'), makePng(96, 96)),
     write(path.join(unpacked, 'save', 'goblin_cleared.json'), '1'),
     write(path.join(unpacked, 'save', 'goblin_gallery.json'), '{"cg1":true}'),
   ]);
@@ -173,6 +175,11 @@ test('Electron unpacked HTML5 & app.asar streaming + dual-mode save bridge + Ref
     assert.ok(uGame, 'Unpacked Electron HTML5 title read from resources/app/game/index.html');
     assert.ok(pGame, 'ASAR game title read from inside app.asar dist/index.html');
     assert.equal(uGame.cover, 'assets/ui/title_kv.png');
+    const uCovers = await fetch(`${base}/api/games/${uGame.id}/covers`, { headers: adminHeaders }).then(r => r.json());
+    const uCoverPaths = uCovers.candidates.map(c => c.path);
+    assert.ok(uCoverPaths.includes('art/logo.png'), 'art/logo.png discovered in COVER_DIRS');
+    assert.ok(uCoverPaths.includes('art/cg/scene1.png'), 'art/cg/scene1.png discovered in COVER_DIRS');
+    assert.ok(uCoverPaths.indexOf('art/logo.png') < uCoverPaths.indexOf('art/cg/scene1.png'), 'art/logo.png prioritized ahead of art/cg/*');
     assert.equal(pGame.engine, 'electron-asar');
     assert.equal(pGame.cover, 'bg/title_background.png');
 

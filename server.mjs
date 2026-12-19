@@ -150,7 +150,7 @@ function isValidSaveName(saveName, engine = 'mv') {
 const RGSS3_SAVE_NAME = /^(?:Save\d{2,3}|QuickSave|PublicData|WindowSize)$/;
 const RPG_HEADER = Buffer.from('5250474d560000000003010000000000','hex');
 const PNG_HEADER = Buffer.from('89504e470d0a1a0a0000000d49484452','hex');
-const COVER_DIRS = ['icon','img/titles1','img/titles2','img/system','img/pictures','assets/ui','assets','bg','ui','cg'];
+const COVER_DIRS = ['icon','img/titles1','img/titles2','img/system','img/pictures','assets/ui','assets','art','art/bg','art/cg','bg','ui','cg'];
 // mist: 移动端 WebGL MAX_TEXTURE_SIZE 上限（Adreno/Mali 常见 4096），超出即静默黑屏；
 // 服务端对超限图片解密→降采样→重加密返回。可用 config.maxTextureSize 覆盖（测试用小值验证管线）。
 const MAX_TEXTURE_SIZE_CONFIG = Number(config.maxTextureSize || 0) || 0;
@@ -882,7 +882,7 @@ function managedCoverFile(rel) {
 function coverPriority(rel) {
   const name=rel.toLowerCase();
   if(name.includes('titles1')) return 0;
-  if(name.includes('title') || name.includes('cover') || name.includes('封面')) return 1;
+  if(name.includes('title') || name.includes('cover') || name.includes('封面') || /(?:^|\/)logo\./.test(name)) return 1;
   if(name.startsWith('icon/')) return 2;
   if(name.includes('system')) return 3;
   return 4;
@@ -2334,7 +2334,7 @@ async function serveFile(req,res,root,pathname,cache='public, max-age=3600',load
 async function serveM4aFallback(req,res,root,sub,gameId,loadSession) {
   if(!/\.m4a$/i.test(sub)) return false;
   let decoded;
-  try{ decoded=decodeURIComponent(sub.replace(/%(?![\\da-f]{2})/gi,'%25')); }catch{ return false; }
+  try{ decoded=decodeURIComponent(sub.replace(/%(?![\da-f]{2})/gi,'%25')); }catch{ return false; }
   const rel = decoded.replace(/^\/+/,'');
   if(!rel || rel.includes('..')) return false;
   const oggRel = '/' + rel.replace(/\.m4a$/i,'.ogg');
